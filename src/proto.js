@@ -11,7 +11,7 @@
   "use strict";
 
   var CFG = {
-    version: "0.1.7", // shown next to the FPS counter; a test checks it matches package.json
+    version: "0.1.8", // shown next to the FPS counter; a test checks it matches package.json
     master: "https://webbouncer-live-v8-0.agario.miniclippt.com",
     protocolVersion: 23,
     clientVersion: 31129,
