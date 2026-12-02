@@ -25,6 +25,25 @@
   var RealWS = window.__maplusRealWS || window.WebSocket;
   var state = P.state = { socket: null, region: null, mode: null, endpoint: null, party: null, pick: null, coreUrl: null };
 
+  // ---------------------------------------------------------------- the core's memory
+  // (unlimited zoom writes the core's zoom there): grabbed when the core instantiates its wasm
+  var wasm = P.wasm = { memory: null };
+  (function () {
+    var WA = window.WebAssembly;
+    if (!WA) return;
+    function grab(res, imports) {
+      try {
+        var inst = res && (res.instance || res), ex = inst && inst.exports;
+        if (ex) for (var k in ex) if (ex[k] instanceof WA.Memory) wasm.memory = ex[k];
+        if (!wasm.memory && imports && imports.env) for (var j in imports.env) if (imports.env[j] instanceof WA.Memory) wasm.memory = imports.env[j];
+      } catch (e) {}
+      return res;
+    }
+    var inst0 = WA.instantiate, ist0 = WA.instantiateStreaming;
+    WA.instantiate = function (src, imports) { return inst0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
+    if (ist0) WA.instantiateStreaming = function (src, imports) { return ist0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
+  })();
+
   // ---------------------------------------------------------------- settings
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
