@@ -815,6 +815,7 @@
       if (fl & 0x04) c.skin = r.strBytes().slice();
       if (fl & 0x08) c.name = r.strBytes().slice();
       if (ext & 0x04) c.pid = r.u32();
+      c.ext = ext & ~0x04; // its other ext bits (0x01 on some food: no bytes of its own), given back as they came
     }
     if (r.left() >= 2) {
       var n = r.u16();
@@ -839,14 +840,15 @@
   };
   // a cell record (2016 layout plus the player id): full (colour, skin, name) or position/size only
   function cellRecord(w, id, c, full) {
-    var fl = (c.flags || 0) | (full ? 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0) : 0) | (full && c.pid ? 0x80 : 0);
+    var ext = full ? ((c.ext || 0) & ~0x04) | (c.pid ? 0x04 : 0) : 0;
+    var fl = (c.flags || 0) | (full ? 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0) : 0) | (ext ? 0x80 : 0);
     w.u32(id).u32(c.x | 0).u32(c.y | 0).u8(c.size & 255).u8((c.size >> 8) & 255).u8(fl);
     if (!full) return w;
-    if (fl & 0x80) w.u8(0x04);
+    if (ext) w.u8(ext);
     w.bytes(c.rgb || [128, 128, 128]);
     if (fl & 0x04) w.bytes(c.skin).u8(0);
     if (fl & 0x08) w.bytes(c.name).u8(0);
-    if (fl & 0x80) w.u32(c.pid);
+    if (ext & 0x04) w.u32(c.pid);
     return w;
   }
   // where our cells are (average weighted by size), to keep an idle cell still
@@ -898,15 +900,16 @@
       if (!id) break;
       r.p += 10;
       var fl = r.u8();
-      var recPid = skipTail(r, fl);
+      var extAt = r.p, recPid = skipTail(r, fl), recExt = fl & 0x80 ? u8[extAt] & ~0x04 : 0;
       var mine = ownerOf(id) === idx;
       if (known[id]) { if (mine) w.bytes(u8.subarray(start, r.p)); continue; }
       if (dead && dead[id]) continue; // gone: not back
       var a = worlds[idx].cells[id] || {}, b = (other && other.cells[id]) || {};
       var rgb = a.rgb || b.rgb, skin = a.skin || b.skin, name = a.name || b.name, pid = recPid || a.pid || b.pid;
-      var nf = (fl & 0x31) | 0x02 | (skin && skin.length ? 0x04 : 0) | (name && name.length ? 0x08 : 0) | (pid ? 0x80 : 0);
+      var ext = (recExt || a.ext || b.ext || 0) | (pid ? 0x04 : 0);
+      var nf = (fl & 0x31) | 0x02 | (skin && skin.length ? 0x04 : 0) | (name && name.length ? 0x08 : 0) | (ext ? 0x80 : 0);
       w.bytes(u8.subarray(start, start + 14)).u8(nf);
-      if (pid) w.u8(0x04);
+      if (ext) w.u8(ext);
       w.bytes(rgb || [128, 128, 128]);
       if (nf & 0x04) w.bytes(skin).u8(0);
       if (nf & 0x08) w.bytes(name).u8(0);

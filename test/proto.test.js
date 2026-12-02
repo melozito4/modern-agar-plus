@@ -172,3 +172,13 @@ test("readBoard: 54 has two more bytes first", () => {
   const b = P.readBoard(new Uint8Array([54, 1, 0, 0x06, 67, 0, 5, 0, 0, 0]));
   assert.deepStrictEqual(b, [{ name: "C", id: 5, me: false }]);
 });
+
+test("World keeps a cell's other ext bits (0x01 on some food) and gives them back", () => {
+  // id 7, x 1, y 2, size 10, flags 0x82 (ext, rgb), ext 0x01, rgb
+  const w0 = new P.Writer().u8(16).u8(0).u8(0).u32(7).u32(1).u32(2).u8(10).u8(0).u8(0x82).u8(0x01).bytes([1, 2, 3]).u32(0).u8(0).u8(0);
+  const w = new P.World(); w.apply(w0.out());
+  assert.strictEqual(w.cells[7].ext, 1);
+  const snap = w.snapshot([])[0], w2 = new P.World(); w2.apply(snap);
+  assert.strictEqual(w2.cells[7].ext, 1);
+  assert.deepStrictEqual([...w2.cells[7].rgb], [1, 2, 3]);
+});
