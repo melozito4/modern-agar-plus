@@ -309,7 +309,7 @@
     pts.forEach(function (p) { x += p.c.x; y += p.c.y; r = Math.max(r, p.c.size); });
     x /= pts.length; y /= pts.length;
     var d = Math.abs(cam[0] - x) + Math.abs(cam[1] - y);
-    if (d < 400 + r) { this._camOff = 0; return; }
+    if (d < 200 + r / 4) { this._camOff = 0; return; } // (seen: ~500 off, the biggest cell 330 across)
     if (!this._camOff) { this._camOff = now; return; }
     if (now - this._camOff < 1500) return;
     this._camOff = 0;
