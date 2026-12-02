@@ -729,6 +729,7 @@
   var fps = P.fps = { frames: 0, value: 0, rings: 0 };
   var zoom = P.zoom = { extra: 1, cam: null, s: 1, natural: 0 };
   var ring = P.ring = { targets: null, matched: 0 };
+  var PINK = "#ff4fb4";
   P.beforeFrame = [];
   (function () {
     var rAF = boot.rAF, pending = null, next = 0, drew = false, idle = null;
@@ -774,13 +775,18 @@
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
     // [scale a, camera x, camera y, scale b, camera x, camera y]: b is the scale it draws with (a is
     // its other copy, equal at rest); the camera twice is the signature
-    function findZoomAddr(F, sv) {
+    // Found by the camera (both copies hold it, close to where the core drew last frame) and the
+    // scale (close to the one it drew with: it changes every frame while zooming or growing).
+    function findZoomAddr(F, sv, cam) {
+      var best = null, bestD = Infinity;
       for (var i = 3; i < F.length - 2; i++) {
-        if (F[i] !== sv || F[i - 2] !== F[i + 1] || F[i - 1] !== F[i + 2]) continue;
-        var o = F[i - 3];
-        if (o > sv * 0.5 && o < sv * 2) return [i - 3, i];
+        var a = F[i - 2];
+        if (a !== F[i + 1] || F[i - 1] !== F[i + 2] || !(F[i] > sv * 0.7 && F[i] < sv * 1.4)) continue;
+        var b = F[i - 1], d = Math.min(Math.abs(a - cam[0]) + Math.abs(b - cam[1]), Math.abs(a + cam[0]) + Math.abs(b + cam[1]));
+        if (d > 600 || !(F[i - 3] > sv * 0.5 && F[i - 3] < sv * 2)) continue;
+        if (d < bestD) { bestD = d; best = [i - 3, i]; }
       }
-      return null;
+      return best;
     }
     function okScale(v) { return v > 0.001 && v < 100; }
     function zoomStart() {
@@ -790,9 +796,9 @@
       if (zoomAddr && !(okScale(F[zoomAddr[0]]) && okScale(F[zoomAddr[1]]) && F[zoomAddr[0] + 1] === F[zoomAddr[1] + 1])) zoomAddr = null;
       if (e === 1) { if (zoomAddr) zoom.natural = F[zoomAddr[1]]; return; }
       if (!zoomAddr) {
-        if (!zoom.s || performance.now() - (zoom.scanAt || 0) < 1000) return;
+        if (!zoom.s || !zoom.cam || performance.now() - (zoom.scanAt || 0) < 1000) return;
         zoom.scanAt = performance.now();
-        zoomAddr = findZoomAddr(F, zoom.s);
+        zoomAddr = findZoomAddr(F, zoom.s, zoom.cam);
         if (!zoomAddr) return;
         log("zoom: the core's scale at", zoomAddr[0] * 8);
       }
@@ -822,7 +828,7 @@
       if (canvas && canvas.id === "canvas" && !mainCtx) mainCtx = ctx;
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
       var sc = ctx.scale, tr = ctx.translate;
-      var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, pendingRing = null, ringDepth = -1;
+      var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
       ctx.translate = function (x, y) {
         if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; }
         lastTr = [x, y];
@@ -837,36 +843,42 @@
         lastTr = null;
         return sc.call(ctx, a, b);
       };
-      ctx.save = function () { depth++; if (ctx === mainCtx) drew = true; return sv.call(ctx); };
+      ctx.save = function () { depth++; fills[depth] = 0; if (ctx === mainCtx) drew = true; return sv.call(ctx); };
       ctx.restore = function () {
         var r = rs.call(ctx);
         depth--;
-        if (pendingRing && depth <= ringDepth) {
-          var p = pendingRing; pendingRing = null; ringDepth = -1;
-          sv.call(ctx); bp.call(ctx);
-          ar.call(ctx, p.x, p.y, p.r, 0, 2 * Math.PI);
-          ctx.strokeStyle = "#ff4fb4"; ctx.lineWidth = Math.max(p.r * 0.07, 4 / (Math.abs(ctx.getTransform().a) || 1));
-          st.call(ctx); rs.call(ctx);
-        }
+        if (ringDepth >= 0 && depth < ringDepth) ringDepth = -1;
         return r;
+      };
+      // a party's yellow outline of our cells is two strokes after the border: pink as well
+      ctx.stroke = function () {
+        if (ringDepth >= 0 && depth >= ringDepth) ctx.strokeStyle = PINK;
+        return st.apply(ctx, arguments);
       };
       ctx.beginPath = function () { npts = 0; minX = minY = Infinity; maxX = maxY = -Infinity; return bp.call(ctx); };
       function pt(x, y) { npts++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
       ctx.moveTo = function (x, y) { if (ring.targets) pt(x, y); return mt.call(ctx, x, y); };
       ctx.lineTo = function (x, y) { if (ring.targets) pt(x, y); return lt.call(ctx, x, y); };
       ctx.arc = function (x, y, r) { if (ring.targets) { pt(x - r, y - r); pt(x + r, y + r); } return ar.apply(ctx, arguments); };
+      // The core draws a cell inside save()/restore(): first its border (the outer polygon, or circle
+      // zoomed out, in a darker colour), then (parties) a yellow outline for our cells, then the
+      // inside. The played cell's border is drawn pink, thicker.
       ctx.fill = function () {
-        var res = fl.apply(ctx, arguments);
-        var T = ring.targets;
-        if (T && npts >= 2 && !pendingRing) {
-          var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, r = (maxX - minX) / 2;
-          for (var i = 0; i < T.length; i++) {
-            var c = T[i], tol = c.r * 0.3 + 25;
-            if (Math.abs(cx - c.x) > tol || Math.abs(cy - c.y) > tol || r < c.r * 0.75 || r > c.r * 1.35 + 10) continue;
-            ring.matched++; pendingRing = { x: cx, y: cy, r: r }; ringDepth = depth - 1;
-            break;
-          }
+        var T = ring.targets, first = (fills[depth] = (fills[depth] || 0) + 1) === 1;
+        if (!T || !first || npts < 2 || ringDepth >= 0) return fl.apply(ctx, arguments);
+        var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, r = (maxX - minX) / 2, hit = null, hd = Infinity;
+        for (var i = 0; i < T.length; i++) {
+          var c = T[i], d = Math.abs(cx - c.x) + Math.abs(cy - c.y);
+          if (d > c.r * 0.6 + 50 || r < c.r * 0.8 || r > c.r * 1.4 + 15) continue;
+          if (d < hd) { hd = d; hit = c; }
         }
+        if (!hit) return fl.apply(ctx, arguments);
+        ring.matched++; ringDepth = depth;
+        ctx.fillStyle = PINK;
+        var res = fl.apply(ctx, arguments);
+        ctx.strokeStyle = PINK; ctx.lineJoin = "round";
+        ctx.lineWidth = Math.max(r * 0.06, 3 / (Math.abs(ctx.getTransform().a) || 1));
+        st.call(ctx);
         return res;
       };
     }
