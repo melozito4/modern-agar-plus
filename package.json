@@ -1,6 +1,6 @@
 {
   "name": "modern-agar-plus",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Userscript for today's agar.io: multibox, server list, keybinds, FPS, unlimited zoom",
   "scripts": {
