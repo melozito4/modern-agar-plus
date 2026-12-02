@@ -515,6 +515,8 @@
       var own = o.own();
       if (own.length) Pt = o.world.center(own);
       if (!Pt && o.t.cam) Pt = { x: o.t.cam[0], y: o.t.cam[1] };
+      // dead, not spectating: where it last looked (the food it knows is there)
+      if (!Pt && o.t.view) Pt = { x: (o.t.view[0] + o.t.view[2]) / 2, y: (o.t.view[1] + o.t.view[3]) / 2 };
     });
     if (!Pt) return;
     var sk = b.seek;
