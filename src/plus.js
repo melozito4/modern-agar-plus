@@ -223,6 +223,7 @@
     var self = this, idx = box.idx, op = b[0], t = box.t;
     var other = this.boxes[1 - idx];
     if (op === 16 || op === 32 || op === 18) aliasIds(b, box.ids, other ? other.world : null);
+    if (op === 16 && state.socket === this) fullmap.onBoxCells(box.world, b);
     box.world.apply(b);
     var merged = !!(other && this.boxes[idx] === box && this.known);
     if (op === 16) {
@@ -448,7 +449,7 @@
     if (!u8 || !u8.length) return; // its FE/FF: ours went out already
     var op = u8[0];
     if (op === 102) {
-      try { var env = pbDecode(u8.subarray(1)), req = env[2] && pbDecode(env[2][0]); if (req && req[1] && req[1][0] === 10) this.login1 = new Uint8Array(u8.subarray(1)); } catch (e) {}
+      try { var env = pbDecode(u8.subarray(1)), req = env[2] && pbDecode(env[2][0]); if (req && req[1] && req[1][0] === 10) { this.login1 = new Uint8Array(u8.subarray(1)); log("cell 1 login (the site's)", P.loginShape ? P.loginShape(this.login1) : ""); } } catch (e) {}
       this._sendTo(this.boxes[0], u8);
       return;
     }
@@ -587,13 +588,19 @@
     function getToken(interactive) {
       var p = settings.account2;
       if (p === "facebook") {
+        // A fresh token from Facebook every time (getLoginStatus with force): the one the SDK keeps
+        // (getAuthResponse) can be expired, which the server refuses as "not authorized by realm".
+        // The site's own login: FB.login with this scope, the access token, realm 2.
         if (!window.FB) return Promise.resolve(null);
-        if (interactive) {
-          var ar = FB.getAuthResponse && FB.getAuthResponse();
-          if (ar && ar.accessToken) return Promise.resolve(ar.accessToken);
-          return new Promise(function (res) { FB.login(function (r2) { res(r2 && r2.authResponse ? r2.authResponse.accessToken : null); }, { scope: "public_profile,email", auth_type: "rerequest" }); });
+        var known = FB.getAuthResponse && FB.getAuthResponse();
+        // no session: the login window, right away (still inside the click, or it's blocked)
+        if (interactive && !(known && known.accessToken)) {
+          return new Promise(function (res) { FB.login(function (r2) { res(r2 && r2.authResponse ? r2.authResponse.accessToken : null); }, { scope: "public_profile,email,user_friends", auth_type: "rerequest" }); });
         }
-        return new Promise(function (res) { FB.getLoginStatus(function (r) { res(r && r.status === "connected" ? r.authResponse.accessToken : null); }); });
+        return new Promise(function (res) {
+          var done = false, t = setTimeout(function () { if (!done) { done = true; res(null); } }, 8000);
+          FB.getLoginStatus(function (r) { if (done) return; done = true; clearTimeout(t); res(r && r.status === "connected" && r.authResponse ? r.authResponse.accessToken : null); }, true);
+        });
       }
       if (p === "google") {
         var auth2 = window.gapi && gapi.auth2 && gapi.auth2.getAuthInstance && gapi.auth2.getAuthInstance();
@@ -604,10 +611,27 @@
       }
       return Promise.resolve(null);
     }
+    // maplus_debug: what a login request holds, the token left out (its length only), to compare
+    // the site's (cell 1) with ours (cell 2)
+    function loginShape(p) {
+      try {
+        var env = pbDecode(p), req = pbDecode(env[2][0]), l = pbDecode(req[10][0]), out = { env: Object.keys(env), req: Object.keys(req) };
+        Object.keys(l).forEach(function (k) {
+          out[k] = l[k].map(function (v) {
+            if (typeof v === "number") return v;
+            if (k === "3") { var tk = pbDecode(v), o = {}; Object.keys(tk).forEach(function (j) { o[j] = tk[j].map(function (x) { return typeof x === "number" ? x : "len " + x.length; }); }); return o; }
+            var d = pbDecode(v), o2 = {}; Object.keys(d).forEach(function (j) { o2[j] = d[j].map(function (x) { return typeof x === "number" ? x : pbStr(x); }); }); return o2;
+          });
+        });
+        return JSON.stringify(out);
+      } catch (e) { return "?"; }
+    }
+    P.loginShape = loginShape;
     function sendLogin2(box) {
       if (!token2 || kicked2 || refused2 || !box || !box.t.ready || box.ws.readyState !== 1) return;
-      box.ws.send(box.t.sendApp(Account.loginRequest(settings.account2, token2)));
-      log("cell 2 login sent (" + settings.account2 + ")");
+      var lr = Account.loginRequest(settings.account2, token2);
+      box.ws.send(box.t.sendApp(lr));
+      log("cell 2 login sent (" + settings.account2 + ")", loginShape(lr));
     }
     function onApp2(box) {
       return function (payload) {
@@ -636,7 +660,7 @@
       // on public servers both look at the top player at first, so they see the same food
       if (!s.isParty() && !alive(s.boxes[0])) s._sendTo(s.boxes[0], new Uint8Array([1]));
       var box = s._newBox(1, { onReady: function (t, res) {
-        if (token2 && !kicked2 && !refused2) { res.toServer.push(t.sendApp(Account.loginRequest(settings.account2, token2))); log("cell 2 login sent"); }
+        if (token2 && !kicked2 && !refused2) { var lr2 = Account.loginRequest(settings.account2, token2); res.toServer.push(t.sendApp(lr2)); log("cell 2 login sent", loginShape(lr2)); }
       } });
       box.t.onApp = onApp2(box);
       s._startMerge();
@@ -795,13 +819,28 @@
     }
     // A cell one of ours just stopped having stays hidden HOLD ms more (eaten by us: the
     // spectator still has it for a tick or two); one of ours got it: hidden at once (no copy on top)
-    var HOLD = 150;
-    function seenByUs(sp, sid, c, now) {
-      var v = mainSees(c.x, c.y, c.size), held = sp.held, h = held[sid];
-      if (!h || v) { held[sid] = { v: v, at: now }; return v; }
-      if (h.v) { if (now - h.at < HOLD) return true; h.v = false; }
+    // Cells one of ours just ate (and its pieces merging): the spectators still have them for a
+    // tick or two, they stay hidden 600 ms. A cell one of ours just stopped seeing (it left its
+    // view) is shown by the spectator at once: holding every change back 150 ms (or 300) left a gap
+    // there, food at the edge of our view came and went.
+    var eaten = [];
+    function onBoxCells(world, u8) {
+      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), n = dv.getUint16(1, true), now = performance.now();
+      for (var i = 0; i < n; i++) {
+        var c = world.cells[dv.getUint32(3 + i * 8 + 4, true)];
+        if (c) eaten.push({ x: c.x, y: c.y, size: c.size, at: now });
+      }
+      while (eaten.length && now - eaten[0].at > 600) eaten.shift();
+    }
+    function justEaten(x, y, size, now) {
+      for (var i = eaten.length - 1; i >= 0; i--) {
+        var e = eaten[i];
+        if (now - e.at > 600) break;
+        if (Math.abs(e.x - x) <= 40 + size * 0.5 && Math.abs(e.y - y) <= 40 + size * 0.5 && Math.abs(e.size - size) <= Math.max(3, size * 0.15)) return true;
+      }
       return false;
     }
+    function seenByUs(sp, sid, c, now) { return mainSees(c.x, c.y, c.size) || justEaten(c.x, c.y, c.size, now); }
     // a cell record for the core: full the first time (with its player id: its skin), position and size after
     function record(w, sid, c, full) { P.cellRecord(w, sid, c, full); }
     // the core's view (the last frame drawn) and half a screen around it
@@ -939,7 +978,7 @@
     // the core was cleared: what the spectators showed is gone
     function onCoreReset() { specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
-    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, COLS: COLS, ROWS: ROWS,
+    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, COLS: COLS, ROWS: ROWS,
       count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
       debug: function () {
         var R = mapRect(sock);
