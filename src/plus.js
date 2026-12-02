@@ -271,17 +271,14 @@
     // arrow the core got then stayed, pointing at where cell 2 had been)
     if (other.t.ownIds.length && !pts.length) return null;
     try {
-      var r = new P.Reader(b, 1), n = r.u16(), keep = [], drop = 0;
+      var out = new Uint8Array(b), dv = new DataView(out.buffer), r = new P.Reader(out, 1), n = r.u16(), cam = zoom.cam;
       for (var i = 0; i < n; i++) {
         var st = r.p, x = r.i32(), y = r.i32(); r.u32(); r.strBytes();
-        if (r.p > b.length) return b;
+        if (r.p > out.length) return b;
         var ours = pts.some(function (c) { return Math.abs(c.x - x) + Math.abs(c.y - y) < 800 + c.size; });
-        if (ours) drop++; else keep.push(b.subarray(st, r.p));
+        if (ours && cam) { dv.setInt32(st, Math.round(cam[0]), true); dv.setInt32(st + 4, Math.round(cam[1]), true); }
       }
-      if (r.p !== b.length || !drop) return b;
-      var w = new Writer().u8(69).u8(keep.length & 255).u8(keep.length >> 8);
-      keep.forEach(function (e) { w.bytes(e); });
-      return w.out();
+      return r.p === out.length ? out : b;
     } catch (e) { return b; }
   };
   // account 1's messages go to the core, but its game over (62: stats, potions) not while cell 2
@@ -1439,10 +1436,11 @@
     function stopFeed() { if (feedTimer) { clearInterval(feedTimer); feedTimer = null; } }
     function target() { var s = state.socket; return s && s.boxes[s.active] ? { s: s, b: s.boxes[s.active] } : null; }
     function eject(tg) { if (tg) tg.s._sendTo(tg.b, new Uint8Array([21])); else try { window.core.eject(); } catch (e) {} }
+    function freshMouse(tg) { if (tg && tg.b.lastMouse) tg.s._sendTo(tg.b, mouseFix(tg.b.lastMouse)); }
     function splits(n) {
       var tg = target();
       for (var i = 0; i < n; i++) (function (i) {
-        setTimeout(function () { if (tg) tg.s._sendTo(tg.b, new Uint8Array([17])); else try { window.core.split(); } catch (e) {} }, i * SPLIT_GAP);
+        setTimeout(function () { if (tg) { freshMouse(tg); tg.s._sendTo(tg.b, new Uint8Array([17])); } else try { window.core.split(); } catch (e) {} }, i * SPLIT_GAP);
       })(i);
     }
     window.addEventListener("keydown", function (e) {
@@ -1702,7 +1700,11 @@
     var core = window.core;
     if (!core || typeof core.connect !== "function") return;
     clearInterval(coreTimer);
-    try { if (core.setFpsCap) core.setFpsCap(0); } catch (e) {}
+    try {
+      var cap = core.setFpsCap;
+      if (cap && !cap.__maplus) { core.setFpsCap = function () { return cap.call(core, 0); }; core.setFpsCap.__maplus = true; }
+      core.setFpsCap(0);
+    } catch (e) {}
   }, 200);
 
   log("ready", CFG.version);
