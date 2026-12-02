@@ -1106,7 +1106,7 @@
       var css = document.createElement("style");
       css.textContent =
         "#agar-io_300x250{display:none!important}" +
-        "#maplus{position:relative;z-index:5;width:325px;height:285px;margin-top:5px;background:#fff;border-radius:10px;box-sizing:border-box;padding:8px 10px;font:13px Ubuntu,Arial,sans-serif;color:#333;text-align:left;display:flex;flex-direction:column}" +
+        "#maplus{position:relative;width:325px;height:285px;margin-top:5px;background:#fff;border-radius:10px;box-sizing:border-box;padding:8px 10px;font:13px Ubuntu,Arial,sans-serif;color:#333;text-align:left;display:flex;flex-direction:column}" +
         "#maplus button{font:12px Ubuntu,Arial,sans-serif;border:1px solid #ccc;background:#f7f7f7;border-radius:4px;padding:2px 6px;cursor:pointer;color:#333}" +
         "#maplus button:hover{border-color:#54c800}#maplus button[disabled]{opacity:.5;cursor:default}" +
         "#maplus .mp-tabs{display:flex;gap:4px;margin-bottom:6px}#maplus .mp-tabs button{flex:1;font-weight:bold}" +
