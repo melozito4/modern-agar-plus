@@ -120,6 +120,7 @@
   }
   function bareEndpoint(url) { return String(url).replace(/^wss?:\/\//, "").replace(/\?.*$/, ""); }
   function partyOf(url) { var m = /[?&]party_id=([^&]+)/.exec(url); return m ? decodeURIComponent(m[1]) : null; }
+  function uiHost() { try { return window.MC && MC.getHost ? MC.getHost() : null; } catch (e) { return null; } }
   function sharedColor(pid, rgb) { var tb = state.pidColors || (state.pidColors = {}); return tb[pid] || (tb[pid] = rgb); }
   var IDENTITY = function () { return { a: 1, b: 0, c: 0, d: 1, sx: 1, sy: 1, tx: 0, ty: 0 }; };
 
@@ -168,7 +169,7 @@
     t.onCaptcha = function () { warn("the server asked for a captcha (cell " + (idx + 1) + ")"); };
     t.onReady = function (res) {
       if (t.calibrate) t.fromCore(new Uint8Array([1])).toServer.forEach(function (p) { res.toServer.push(p); }); // look at the top player, like the others
-      if (idx === 0 && !self.link.ready) self._fire("message", { type: "message", data: self.link.hello(t.serverVersion).buffer });
+      if (idx === 0 && !self.link.ready) self._fire("message", { type: "message", data: self.link.hello(t.serverVersion, [uiHost()]).buffer });
       if (idx === 0 && self.login1 && opts.restart) res.toServer.push(t.sendApp(self.login1));
       if (opts.onReady) opts.onReady(t, res);
     };

@@ -60,6 +60,19 @@ test("CoreLink: party url (query) — the spelling that decrypts is kept", () =>
   }
 });
 
+// seen live: the core keys on MC.getHost() (the host the site's UI stored), not on the url it dialled
+test("CoreLink: the UI's host as an extra spelling", () => {
+  const other = "web-arenas-live-v25-0.agario.miniclippt.com/eu-west-2/3-8-78-109";
+  const link = new P.CoreLink("wss://" + EP, 42);
+  const core = new P.FakeCore("wss://" + other);
+  core.on241(link.hello(VER, [other]));
+  const m = new Uint8Array(13); m[0] = 16;
+  assert.strictEqual(link.fromCore(core.send(m))[0], 16);
+  assert.strictEqual(link.which, other);
+  // measured: K 2718797431, ver above, UI host `other` -> the core's first key
+  assert.strictEqual(P.murmur2(other + VER, 255), 3898229520);
+});
+
 test("CoreLink: handshake before 241 is swallowed", () => {
   const link = new P.CoreLink("wss://" + EP);
   assert.strictEqual(link.fromCore(new Uint8Array([254, 23, 0, 0, 0])), null);

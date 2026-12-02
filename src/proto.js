@@ -1152,11 +1152,13 @@
     this.ver = null; this.inKey = 0; this.outKey = null; this.cands = []; this.ready = false;
     this.which = null; // the url spelling that matched
   }
-  CoreLink.prototype.hello = function (ver) {
+  // extra: more spellings to try (the page adds MC.getHost(): the core keys on the host the site's UI
+  // stored, which is the url it was given unless something else called core.connect)
+  CoreLink.prototype.hello = function (ver, extra) {
     this.ver = String(ver || "");
     this.inKey = (this.K ^ CFG.clientVersion) >>> 0;
     var bare = this.url.replace(/^wss?:\/\//, ""), noQuery = bare.replace(/\?.*$/, ""), seen = {}, self = this;
-    [bare, noQuery].forEach(function (u) { if (!seen[u]) { seen[u] = 1; self.cands.push({ u: u, key: murmur2(u + self.ver, 255) }); } });
+    [bare, noQuery].concat((extra || []).map(function (x) { return String(x || "").replace(/^wss?:\/\//, ""); })).forEach(function (u) { if (u && !seen[u]) { seen[u] = 1; self.cands.push({ u: u, key: murmur2(u + self.ver, 255) }); } });
     this.ready = true;
     var w = new Writer().u8(241).u32(this.K);
     for (var i = 0; i < this.ver.length; i++) w.u8(this.ver.charCodeAt(i));
