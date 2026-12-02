@@ -245,14 +245,77 @@
       if (merged) other.own().forEach(function (oid) { self._toCore(new Writer().u8(32).u32(oid).out()); });
     } else if (op === 18) this._resetCore(merged ? other : null);
     else if (op === 64) { if (idx === 0 || !merged) this._toCore(b); }
-    else if (op === 69) { if (idx === 0 && isIdentity(t.xf)) this._toCore(b); } // minimap: only in the core's own frame
-    else if (idx === 0 || !merged) { if (op !== 102 || idx === 0) this._toCore(b); }  // leaderboard, account 1, quests…
+    else if (op === 69) { if (idx === 0 && isIdentity(t.xf)) { var m69 = this._party69(b); if (m69) this._toCore(m69); } } // party members: only in the core's own frame
+    else if (op === 102) { if (idx === 0) this._app1(b); } // account 1
+    else if (idx === 0 || !merged) this._toCore(b);  // leaderboard, quests…
     if ((op === 53 || op === 54) && idx === 0) servers.onBoard(t.board);
     if (op === 16 || op === 32 || op === 18 || op === 20) {
       var alive = t.ownIds.length > 0;
       if (box.wasAlive && !alive && this.active === idx) multibox.onDeath(this, idx);
       box.wasAlive = alive;
+      // cell 1's game over, held back while cell 2 played: shown once both are dead, dropped when
+      // cell 1 plays again
+      if (this._held62 && this.boxes[0] && this.boxes[0].wasAlive) this._held62 = null;
+      if (this._held62 && !this.boxes.some(function (x) { return x && x.wasAlive; })) { var g = this._held62; this._held62 = null; this._toCore(g); }
     }
+    if (op === 16) this._camFix();
+  };
+  // 69: where the other members of the party are (x, y i32, u32, a string), drawn by the core as
+  // an arrow at the screen's edge. Our other cell is one of them: not to the core.
+  GameSocket.prototype._party69 = function (b) {
+    var other = this.boxes[1], pts = [];
+    if (!other) return b;
+    other.own().forEach(function (id) { var c = other.world.cells[id]; if (c) pts.push(c); });
+    try {
+      var r = new P.Reader(b, 1), n = r.u16(), keep = [], drop = 0;
+      for (var i = 0; i < n; i++) {
+        var st = r.p, x = r.i32(), y = r.i32(); r.u32(); r.strBytes();
+        if (r.p > b.length) return b;
+        var ours = pts.some(function (c) { return Math.abs(c.x - x) + Math.abs(c.y - y) < 800 + c.size; });
+        if (ours) drop++; else keep.push(b.subarray(st, r.p));
+      }
+      if (r.p !== b.length || !drop) return b;
+      var w = new Writer().u8(69).u8(keep.length & 255).u8(keep.length >> 8);
+      keep.forEach(function (e) { w.bytes(e); });
+      return w.out();
+    } catch (e) { return b; }
+  };
+  // account 1's messages go to the core, but its game over (62: stats, potions) not while cell 2
+  // plays on: the site put up its death screen over the game
+  GameSocket.prototype._app1 = function (b) {
+    var self = this, raw = new Uint8Array(b);
+    this._appQ = (this._appQ || Promise.resolve()).then(function () {
+      return Account.openEnvelope(raw.subarray(1), inflate).catch(function () { return null; });
+    }).then(function (req) {
+      if (state.socket !== self || self.readyState !== 1) return;
+      var type = req && req[1] ? req[1][0] : 0, b1 = self.boxes[1];
+      if (type === 62 && b1 && b1.wasAlive) { self._held62 = raw; log("multibox: cell 1's game over held back (cell 2 plays on)"); return; }
+      self._toCore(raw);
+    });
+  };
+  // Safety net for the camera: the core centres on the cells it holds as ours (the plain mean,
+  // measured); if its camera stays far from where our live cells are for 1.5 s, something it holds
+  // as ours isn't (seen: the camera well above both cells, nothing there). Its list is cleared (20)
+  // and our live cells given to it again (32).
+  GameSocket.prototype._camFix = function () {
+    var cam = zoom.cam, now = Date.now(), pts = [], self = this;
+    if (!cam || !this.boxes[1] || !zoom.at || performance.now() - zoom.at > 1000) return;
+    this.boxes.forEach(function (b) {
+      if (!b || b.cal) return;
+      b.own().forEach(function (id) { var c = b.world.cells[id]; if (c && self.coreCells[id]) pts.push({ id: id, c: c }); });
+    });
+    if (!pts.length) { this._camOff = 0; return; }
+    var x = 0, y = 0, r = 0;
+    pts.forEach(function (p) { x += p.c.x; y += p.c.y; r = Math.max(r, p.c.size); });
+    x /= pts.length; y /= pts.length;
+    var d = Math.abs(cam[0] - x) + Math.abs(cam[1] - y);
+    if (d < 400 + r) { this._camOff = 0; return; }
+    if (!this._camOff) { this._camOff = now; return; }
+    if (now - this._camOff < 1500) return;
+    this._camOff = 0;
+    log("multibox: the camera was " + Math.round(d) + " off our cells: the core's list of our cells made again (" + pts.length + ")");
+    this._toCore(new Uint8Array([20]));
+    pts.forEach(function (p) { self._toCore(new Writer().u8(32).u32(p.id).out()); });
   };
   // The core's camera centres on the cells it holds as ours (op 32). A cell of ours taken off the
   // core (a duplicate, a ghost check) and sent again later comes back as anyone's cell: the camera
@@ -694,33 +757,7 @@
       return [R[0] + c * w, R[1] + r * h, R[0] + (c + 1) * w, R[1] + (r + 1) * h];
     }
     function inRect(v, x, y) { return x >= v[0] && x < v[2] && y >= v[1] && y < v[3]; }
-    // the part of the map our own connections are sent cells for: the rectangle their cells take
-    // up, cut to what the server sends them now (the view rectangle while playing; spectating,
-    // around the camera)
-    var ownRects = null, ownKey = "";
     function tickKey() { return sock ? sock.boxes.map(function (b) { return b ? b.world.tick : -1; }).join(",") : ""; }
-    function coverage() {
-      var key = tickKey();
-      if (ownRects && key === ownKey) return ownRects;
-      var out = [], now = Date.now();
-      if (sock) sock.boxes.forEach(function (b) {
-        if (!b) return;
-        var cs = b.world.cells, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, n = 0;
-        for (var id in cs) {
-          var c = cs[id];
-          if (c.x < x0) x0 = c.x; if (c.x > x1) x1 = c.x;
-          if (c.y < y0) y0 = c.y; if (c.y > y1) y1 = c.y;
-          n++;
-        }
-        if (n < 3) return;
-        var v = b.t.view, cm = b.t.cam;
-        if (v && now - (b.t.viewAt || 0) < 1500) { x0 = Math.max(x0, v[0]); y0 = Math.max(y0, v[1]); x1 = Math.min(x1, v[2]); y1 = Math.min(y1, v[3]); }
-        else if (cm && now - (b.t.camAt || 0) < 1500) { x0 = Math.max(x0, cm[0] - 2500); y0 = Math.max(y0, cm[1] - 1450); x1 = Math.min(x1, cm[0] + 2500); y1 = Math.min(y1, cm[1] + 1450); }
-        if (x1 > x0 && y1 > y0) out.push([x0, y0, x1, y1]);
-      });
-      ownRects = out; ownKey = key;
-      return out;
-    }
     // our connections' cells on a grid (rebuilt when they update), to find one near a point
     var GRID = 200, ownGrid = null, ownGridKey = "";
     function gridOfOwn() {
@@ -738,16 +775,14 @@
       ownGrid = g; ownGridKey = key;
       return g;
     }
-    // Does one of our connections show this cell already? Well inside its area (more than DEEP from
-    // the edge): yes. Near the edge (it moves every tick) only when one of ours has this cell.
-    var DEEP = 150;
+    // Does one of our connections have this cell? Only a cell close by of the same size counts (a
+    // party's frames match to the unit: food is where it is, a moving cell a tick ahead). Hiding
+    // everything inside the rectangle our cells take up (Late2016agar's, for public servers' frames
+    // a few units off) left its corners empty: the server sends a connection less than that
+    // rectangle, and food around our cell came and went as it moved.
     function mainSees(x, y, size) {
-      var R = coverage(), i;
-      for (i = 0; i < R.length; i++) {
-        var r = R[i];
-        if (x >= r[0] + DEEP && x <= r[2] - DEEP && y >= r[1] + DEEP && y <= r[3] - DEEP) return true;
-      }
-      var g = gridOfOwn(), tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID);
+      var g = gridOfOwn(), tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID), i;
+      if (size <= 25) { tol = 3; ds = 3; n = 1; } // food: where it is
       var gx = Math.floor(x / GRID), gy = Math.floor(y / GRID);
       for (var a = gx - n; a <= gx + n; a++) for (var b = gy - n; b <= gy + n; b++) {
         var l = g.get(a * 100000 + b); if (!l) continue;
@@ -758,14 +793,14 @@
       }
       return false;
     }
-    // mainSees held for at least HOLD ms once it changes for a cell (at the edge it went back and
-    // forth from one update to the next: the cell blinked)
-    var HOLD = 300;
+    // A cell one of ours just stopped having stays hidden HOLD ms more (eaten by us: the
+    // spectator still has it for a tick or two); one of ours got it: hidden at once (no copy on top)
+    var HOLD = 150;
     function seenByUs(sp, sid, c, now) {
       var v = mainSees(c.x, c.y, c.size), held = sp.held, h = held[sid];
-      if (!h) { held[sid] = { v: v, at: now }; return v; }
-      if (v !== h.v) { if (now - h.at < HOLD) return h.v; h.v = v; h.at = now; }
-      return v;
+      if (!h || v) { held[sid] = { v: v, at: now }; return v; }
+      if (h.v) { if (now - h.at < HOLD) return true; h.v = false; }
+      return false;
     }
     // a cell record for the core: full the first time, position and size after
     function record(w, sid, c, full) {
@@ -1380,6 +1415,28 @@
       if (/^skin_custom/.test(id)) return CUSTOM_SKINS + id + ".png";
       return null;
     }
+    // Animated skins have no picture of their own: the first frame of their animation (512 x 512
+    // at the top left of the spine .png), cut out with the image's size once it's loaded. They were
+    // left out of the panel's grid (blank buttons).
+    var spineDims = {};
+    function skinStyle(id) {
+      if (id === "skin_empty") return "";
+      var url = skinImg(id), e = skins.book.byProduct[id];
+      if (url) return "background-image:url(&quot;" + esc(url) + "&quot;)";
+      var png = e && e.spinePng;
+      if (!png) return "";
+      var d = spineDims[png];
+      if (!d) {
+        if (d === undefined) {
+          spineDims[png] = null;
+          var im = new Image();
+          im.onload = function () { spineDims[png] = [im.naturalWidth, im.naturalHeight]; refresh(); };
+          im.src = png;
+        }
+        return "";
+      }
+      return "background-image:url(&quot;" + esc(png) + "&quot;);background-size:" + (d[0] / 512 * 40).toFixed(1) + "px " + (d[1] / 512 * 40).toFixed(1) + "px;background-position:0 0;background-origin:border-box";
+    }
     function xpNeeded(level) { var t = skins.xpTable; if (!t) return 0; for (var i = 0; i < t.length; i++) if (t[i].level === level) return t[i].xpToNextLevel; return 0; }
 
     function serversHtml() {
@@ -1429,9 +1486,9 @@
       var owned = Object.keys(u.wallet).filter(function (id) { return u.wallet[id] > 0 && (skins.book.byProduct[id] || /^skin_custom/.test(id)); });
       h += '<div class="mp-small">Skin (click to equip):</div><div class="mp-grid">';
       ["skin_empty"].concat(owned).forEach(function (id) {
-        var img = id === "skin_empty" ? null : skinImg(id), on = u.skin === id || (!u.skin && id === "skin_empty");
+        var on = u.skin === id || (!u.skin && id === "skin_empty");
         h += '<button type="button" class="mp-skin' + (on ? " mp-on" : "") + '" data-skin="' + esc(id) + '" title="' + esc(id === "skin_empty" ? "No skin" : nameOf(id)) + '" style="' +
-          (img ? "background-image:url(&quot;" + esc(img) + "&quot;)" : "") + '"></button>';
+          skinStyle(id) + '"></button>';
       });
       h += "</div>";
       var BOOSTS = ["xp_boost_2x_1h", "xp_boost_2x_24h", "xp_boost_3x_1h", "xp_boost_3x_24h", "mass_boost_2x_1h", "mass_boost_2x_24h", "mass_boost_3x_1h", "mass_boost_3x_24h"];
