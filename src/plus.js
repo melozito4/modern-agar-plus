@@ -9,8 +9,8 @@
  */
 (function () {
   "use strict";
-  var P = window.MAPlus;
-  if (!P || window.__maplusPage) return;
+  var P = window.MAPlus, boot = window.__maplusBoot;
+  if (!P || !boot || window.__maplusPage) return;
   window.__maplusPage = true;
 
   var CFG = P.CFG, Translator = P.Translator, CoreLink = P.CoreLink, World = P.World, Writer = P.Writer;
@@ -22,27 +22,11 @@
   var DEBUG = /[?&]maplus_debug=1/.test(location.search);
   var log = function () { if (DEBUG) console.log.apply(console, ["[maplus]"].concat([].slice.call(arguments))); };
   var warn = function () { console.warn.apply(console, ["[maplus]"].concat([].slice.call(arguments))); };
-  var RealWS = window.__maplusRealWS || window.WebSocket;
+  var RealWS = boot.RealWS;
   var state = P.state = { socket: null, region: null, mode: null, endpoint: null, party: null, pick: null, coreUrl: null };
 
-  // ---------------------------------------------------------------- the core's memory
-  // (unlimited zoom writes the core's zoom there): grabbed when the core instantiates its wasm
-  var wasm = P.wasm = { memory: null };
-  (function () {
-    var WA = window.WebAssembly;
-    if (!WA) return;
-    function grab(res, imports) {
-      try {
-        var inst = res && (res.instance || res), ex = inst && inst.exports;
-        if (ex) for (var k in ex) if (ex[k] instanceof WA.Memory) wasm.memory = ex[k];
-        if (!wasm.memory && imports && imports.env) for (var j in imports.env) if (imports.env[j] instanceof WA.Memory) wasm.memory = imports.env[j];
-      } catch (e) {}
-      return res;
-    }
-    var inst0 = WA.instantiate, ist0 = WA.instantiateStreaming;
-    WA.instantiate = function (src, imports) { return inst0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
-    if (ist0) WA.instantiateStreaming = function (src, imports) { return ist0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
-  })();
+  // the core's memory (unlimited zoom writes the core's scale there), from boot.js
+  var wasm = P.wasm = { get memory() { return boot.memory; } };
 
   // ---------------------------------------------------------------- settings
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
@@ -75,41 +59,34 @@
 
   // The site's own findServer / getToken (XHR): region and mode come from their bodies; a server
   // picked in our list answers findServer while region and mode stay the same.
-  (function () {
-    var open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (m, url) { this.__maplusUrl = String(url || ""); return open.apply(this, arguments); };
-    XMLHttpRequest.prototype.send = function (body) {
-      var url = this.__maplusUrl || "";
-      if (/\/v4\/(findServer|findServerWithFriends|getToken|createToken)$/.test(url) && body) {
-        try {
-          var f = pbDecode(new Uint8Array(body.buffer ? body.buffer.slice(body.byteOffset || 0, (body.byteOffset || 0) + body.byteLength) : body));
-          var ri = f[1] && pbDecode(f[1][0]);
-          if (ri) {
-            // createToken sends "EU-London:party" as the region
-            var rg = pbStr(ri[1] && ri[1][0]), md = pbStr(ri[2] && ri[2][0]);
-            if (rg.indexOf(":") >= 0) { var sp = P.splitRegionMode(rg); rg = sp.region; md = md || sp.mode; }
-            if (rg) state.region = rg;
-            if (md) state.mode = md;
-          }
-        } catch (e) {}
-        var pk = state.pick;
-        if (/findServer/.test(url) && pk && pk.region === state.region && pk.mode === state.mode) {
-          log("findServer answered with the picked server", pk.ep);
-          var xhr = this, resp = JSON.stringify({ endpoints: { http: pk.ep, https: pk.ep }, status: "ok" });
-          Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
-          Object.defineProperty(xhr, "status", { value: 200, configurable: true });
-          Object.defineProperty(xhr, "responseText", { value: resp, configurable: true });
-          Object.defineProperty(xhr, "response", { value: resp, configurable: true });
-          setTimeout(function () {
-            try { if (xhr.onreadystatechange) xhr.onreadystatechange(new Event("readystatechange")); } catch (e) {}
-            xhr.dispatchEvent(new Event("load")); xhr.dispatchEvent(new Event("loadend"));
-          }, 0);
-          return;
-        }
-      }
-      return send.apply(this, arguments);
-    };
-  })();
+  function onBouncer(entry) {
+    try {
+      var f = pbDecode(entry.body), ri = f[1] && pbDecode(f[1][0]);
+      if (!ri) return;
+      // createToken sends "EU-London:party" as the region
+      var rg = pbStr(ri[1] && ri[1][0]), md = pbStr(ri[2] && ri[2][0]);
+      if (rg.indexOf(":") >= 0) { var sp = P.splitRegionMode(rg); rg = sp.region; md = md || sp.mode; }
+      if (rg) state.region = rg;
+      if (md) state.mode = md;
+    } catch (e) {}
+  }
+  boot.bouncer.forEach(onBouncer); // asked before this script was there
+  boot.onBouncer = function (xhr, url) {
+    onBouncer(boot.bouncer[boot.bouncer.length - 1]);
+    var pk = state.pick;
+    if (!/findServer/.test(url) || !pk || pk.region !== state.region || pk.mode !== state.mode) return false;
+    log("findServer answered with the picked server", pk.ep);
+    var resp = JSON.stringify({ endpoints: { http: pk.ep, https: pk.ep }, status: "ok" });
+    Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
+    Object.defineProperty(xhr, "status", { value: 200, configurable: true });
+    Object.defineProperty(xhr, "responseText", { value: resp, configurable: true });
+    Object.defineProperty(xhr, "response", { value: resp, configurable: true });
+    setTimeout(function () {
+      try { if (xhr.onreadystatechange) xhr.onreadystatechange(new Event("readystatechange")); } catch (e) {}
+      xhr.dispatchEvent(new Event("load")); xhr.dispatchEvent(new Event("loadend"));
+    }, 0);
+    return true;
+  };
 
   // ---------------------------------------------------------------- skins (cell 2's panel)
   var CONFIG_BASE = "https://configs-web.agario.miniclippt.com/live/v15/";
@@ -140,9 +117,7 @@
   }
 
   // ---------------------------------------------------------------- the core's socket
-  function isGameUrl(url) {
-    return /^wss?:\/\//.test(url) && /miniclippt\.com\//.test(url) && !/webbouncer/.test(url);
-  }
+
   function bareEndpoint(url) { return String(url).replace(/^wss?:\/\//, "").replace(/\?.*$/, ""); }
   function partyOf(url) { var m = /[?&]party_id=([^&]+)/.exec(url); return m ? decodeURIComponent(m[1]) : null; }
   function uiHost() { try { return window.MC && MC.getHost ? MC.getHost() : null; } catch (e) { return null; } }
@@ -496,14 +471,16 @@
     p.calibrated(xf);
   }, 300);
 
-  window.WebSocket = function (url, protocols) {
-    if (isGameUrl(url)) return new GameSocket(url);
-    return protocols === undefined ? new RealWS(url) : new RealWS(url, protocols);
+  // a socket the core opened before this script was there (boot.js held it): it becomes ours
+  GameSocket.adopt = function (p) {
+    var keep = { onopen: p.onopen, onmessage: p.onmessage, onclose: p.onclose, onerror: p.onerror, _ls: p._ls };
+    Object.setPrototypeOf(p, GameSocket.prototype);
+    GameSocket.call(p, p.url);
+    for (var k in keep) if (keep[k]) p[k] = keep[k];
+    return p;
   };
-  window.WebSocket.prototype = RealWS.prototype;
-  window.WebSocket.CONNECTING = 0; window.WebSocket.OPEN = 1; window.WebSocket.CLOSING = 2; window.WebSocket.CLOSED = 3;
-  // sockets the core opened before this script was ready (the loader keeps them waiting)
-  if (window.__maplusPending) { var pend0 = window.__maplusPending; window.__maplusPending = null; pend0.forEach(function (f) { f(); }); }
+  boot.GameSocket = GameSocket;
+  (function () { var list = boot.pending; boot.pending = []; list.forEach(function (p) { if (!p._closed) GameSocket.adopt(p); }); })();
   P.GameSocket = GameSocket;
 
   // ---------------------------------------------------------------- multibox
@@ -751,13 +728,7 @@
   var ring = P.ring = { targets: null, matched: 0 };
   P.beforeFrame = [];
   (function () {
-    var rAF = window.requestAnimationFrame.bind(window), coreLoop = null, pending = null, next = 0;
-    function isCoreLoop(cb) {
-      if (cb === coreLoop) return true;
-      if (coreLoop) return false;
-      if (String(new Error().stack || "").indexOf("agario.core") < 0) return false;
-      coreLoop = cb; return true;
-    }
+    var rAF = boot.rAF, pending = null, next = 0;
     function frame(cb, t) {
       fps.frames++;
       ring.targets = settings.ring ? ringTargets() : null;
@@ -775,8 +746,8 @@
       if (cap < UNCAPPED) next = Math.max(next + 1000 / cap, now - 1000 / cap);
       frame(cb, now);
     };
-    window.requestAnimationFrame = function (cb) {
-      if (typeof cb !== "function" || !isCoreLoop(cb)) return rAF(cb);
+    // the core's loop (boot.js tells it apart): uncapped or capped on a MessageChannel, or vsync
+    boot.onFrame = function (cb) {
       if (!+settings.fps || document.hidden) return rAF(function (t) { frame(cb, t); });
       pending = cb; chan.port2.postMessage(0);
       return 0;
@@ -834,12 +805,9 @@
       box.own().forEach(function (id) { var c = box.world.cells[id]; if (c) out.push({ x: c.x, y: c.y, r: c.size }); });
       return out.length ? out : null;
     }
-    var getContext = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function (type) {
-      var ctx = getContext.apply(this, arguments);
-      if (type === "2d" && ctx && !ctx.__maplus && String(new Error().stack || "").indexOf("agario.core") >= 0) hook(ctx, this);
-      return ctx;
-    };
+    var getContext = boot.getContext;
+    boot.onContext = function (ctx, canvas) { if (!ctx.__maplus) hook(ctx, canvas); };
+    boot.contexts.forEach(function (c) { boot.onContext(c.ctx, c.canvas); });
     function hook(ctx, canvas) {
       ctx.__maplus = true;
       if (canvas && canvas.id === "canvas" && !mainCtx) mainCtx = ctx;
