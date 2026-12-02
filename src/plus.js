@@ -750,6 +750,7 @@
   var fps = P.fps = { frames: 0, value: 0, rings: 0 };
   var zoom = P.zoom = { extra: 1, cam: null, s: 1, fixMouse: function () {} };
   var ring = P.ring = { targets: null, matched: 0 };
+  P.beforeFrame = [];
   (function () {
     var rAF = window.requestAnimationFrame.bind(window), coreLoop = null, pending = null, next = 0;
     function isCoreLoop(cb) {
@@ -763,6 +764,7 @@
       ring.targets = settings.ring ? ringTargets() : null;
       ring.matched = 0;
       // unlimited zoom: the core draws a canvas 1/e times bigger (see fakeSize), shown at e
+      for (var hi = 0; hi < P.beforeFrame.length; hi++) { try { P.beforeFrame[hi](); } catch (er) {} }
       var e = zoomNow();
       if (e !== 1 && mainCtx) mainCtx.setTransform(e, 0, 0, e, 0, 0);
       try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; if (e !== 1 && mainCtx) mainCtx.setTransform(1, 0, 0, 1, 0, 0); }
