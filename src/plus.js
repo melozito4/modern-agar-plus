@@ -551,21 +551,28 @@
     var pend = s.boxes.filter(function (b) { return b && b.cal; }).concat(fullmap.pending());
     if (!pend.length) return;
     var worlds = s.boxes.filter(function (b) { return b && !b.cal; }).map(function (b) { return b.world; });
-    // cell 2 first; spectators in turn, against ours and the spectators already in our frame
-    var p = pend[0].idx !== undefined ? pend[0] : pend[(calibTurn++) % pend.length];
-    var known = foodOf(worlds.concat(fullmap.framedWorlds()), 700), raw = foodOf([p.cal], 350);
-    var B0 = s.coreBorder, Bk = p.t.border;
-    if (!Bk) return;
-    var W0 = B0[2] - B0[0], H0 = B0[3] - B0[1], Wk = Bk[2] - Bk[0], Hk = Bk[3] - Bk[1];
-    var scale = function (a) { return a ? [W0 / Wk, H0 / Hk] : [W0 / Hk, H0 / Wk]; };
+    // against ours and the spectators already in our frame (they cover the map: a spectator still
+    // looking matches one of them wherever it is); up to 3 a round, cell 2 first (fitFrames groups
+    // food by size: cheap)
+    var known = foodOf(worlds.concat(fullmap.framedWorlds()), 2000);
+    var cell2 = pend.filter(function (p) { return p.idx !== undefined; }), specs = pend.filter(function (p) { return p.idx === undefined; });
+    var round = cell2.slice(0, 1);
+    for (var i = 0; i < specs.length && round.length < 3; i++) round.push(specs[(calibTurn + i) % specs.length]);
+    calibTurn += 2;
     // matches needed: 20, fewer when ours see less (a small cell sees ~15 pieces of food: the
     // frame was never found then); still at least 8, and 3 times the next orientation's
     var need = Math.min(20, Math.max(8, Math.floor(known.length * 0.5)));
-    var xf = known.length >= 12 && raw.length >= 12 ? fitFrames(known, raw, need, scale) : null;
-    if (!xf) { seekFrame(s, p, scale); return; }
-    if (p.seek) { p.seek = null; if (!p.send) { p.roam = false; s._sendTo(p, new Uint8Array([19])); } } // a spectator stays in free roam
-    log("frame found for " + (p.send ? "spectator " + (p.k + 1) : "cell " + (p.idx + 1)) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
-    p.calibrated(xf);
+    round.forEach(function (p) {
+      var raw = foodOf([p.cal], 350), B0 = s.coreBorder, Bk = p.t.border;
+      if (!Bk) return;
+      var W0 = B0[2] - B0[0], H0 = B0[3] - B0[1], Wk = Bk[2] - Bk[0], Hk = Bk[3] - Bk[1];
+      var scale = function (a) { return a ? [W0 / Wk, H0 / Hk] : [W0 / Hk, H0 / Wk]; };
+      var xf = known.length >= 12 && raw.length >= 12 ? fitFrames(known, raw, need, scale) : null;
+      if (!xf) { seekFrame(s, p, scale); return; }
+      if (p.seek) { p.seek = null; if (!p.send) { p.roam = false; s._sendTo(p, new Uint8Array([19])); } } // a spectator stays in free roam
+      log("frame found for " + (p.send ? "spectator " + (p.k + 1) : "cell " + (p.idx + 1)) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
+      p.calibrated(xf);
+    });
   }, 300);
 
   // a socket the core opened before this script was there (boot.js held it): it becomes ours
