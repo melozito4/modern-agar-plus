@@ -507,7 +507,7 @@
   // a connection that doesn't see what ours see (Z on a public server): free roam, its camera taken
   // to our other cell for each of the 8 orientations in turn
   function seekFrame(s, b, scale) {
-    var now = Date.now();
+    var now = Date.now(), out = b.send || function (u8) { s._sendTo(b, u8); };
     if (!b.t.border || now - (b.calSince || now) < 2500) return;
     var Pt = null;
     s.boxes.forEach(function (o) {
@@ -518,7 +518,7 @@
     });
     if (!Pt) return;
     var sk = b.seek;
-    if (!sk) { sk = b.seek = { h: -1, since: 0, near: 0, wait: 0, tried: {} }; s._sendTo(b, new Uint8Array([18])); log("frame: looking for it in free roam"); }
+    if (!sk) { sk = b.seek = { h: -1, since: 0, near: 0, wait: 0, tried: {} }; if (!b.roam) out(new Uint8Array([18])); b.roam = true; log("frame: looking for it in free roam"); }
     var Bk = b.t.border, cx = (Bk[0] + Bk[2]) / 2, cy = (Bk[1] + Bk[3]) / 2;
     var C = s.coreBorder, ccx = C ? (C[0] + C[2]) / 2 : 0, ccy = C ? (C[1] + C[3]) / 2 : 0;
     function hyp(h) {
@@ -542,23 +542,26 @@
     }
     var a = new Uint8Array(13), dv = new DataView(a.buffer);
     a[0] = 16; dv.setInt32(1, Math.round(target[0]), true); dv.setInt32(5, Math.round(target[1]), true);
-    s._sendTo(b, a);
+    out(a);
   }
+  var calibTurn = 0;
   setInterval(function () {
     var s = state.socket;
     if (!s || s.readyState !== 1 || !s.coreBorder) return;
-    var pend = s.boxes.filter(function (b) { return b && b.cal; });
+    var pend = s.boxes.filter(function (b) { return b && b.cal; }).concat(fullmap.pending());
     if (!pend.length) return;
     var worlds = s.boxes.filter(function (b) { return b && !b.cal; }).map(function (b) { return b.world; });
-    var p = pend[0], known = foodOf(worlds, 700), raw = foodOf([p.cal], 350);
+    // cell 2 first; spectators in turn, against ours and the spectators already in our frame
+    var p = pend[0].idx !== undefined ? pend[0] : pend[(calibTurn++) % pend.length];
+    var known = foodOf(worlds.concat(fullmap.framedWorlds()), 700), raw = foodOf([p.cal], 350);
     var B0 = s.coreBorder, Bk = p.t.border;
     if (!Bk) return;
     var W0 = B0[2] - B0[0], H0 = B0[3] - B0[1], Wk = Bk[2] - Bk[0], Hk = Bk[3] - Bk[1];
     var scale = function (a) { return a ? [W0 / Wk, H0 / Hk] : [W0 / Hk, H0 / Wk]; };
     var xf = known.length >= 20 && raw.length >= 20 ? fitFrames(known, raw, 20, scale) : null;
     if (!xf) { seekFrame(s, p, scale); return; }
-    if (p.seek) { p.seek = null; s._sendTo(p, new Uint8Array([19])); }
-    log("frame found for cell " + (p.idx + 1) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
+    if (p.seek) { p.seek = null; if (!p.send) { p.roam = false; s._sendTo(p, new Uint8Array([19])); } } // a spectator stays in free roam
+    log("frame found for " + (p.send ? "spectator " + (p.k + 1) : "cell " + (p.idx + 1)) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
     p.calibrated(xf);
   }, 300);
 
@@ -809,7 +812,7 @@
     // rectangle, and food around our cell came and went as it moved.
     function mainSees(x, y, size) {
       var g = gridOfOwn(), tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID), i;
-      if (size <= 25) { tol = 3; ds = 3; n = 1; } // food: where it is
+      if (size <= 25) { tol = sock && sock.isParty() ? 3 : 15; ds = 3; n = 1; } // food: where it is (public servers' frames: a few units off)
       var gx = Math.floor(x / GRID), gy = Math.floor(y / GRID);
       for (var a = gx - n; a <= gx + n; a++) for (var b = gy - n; b <= gy + n; b++) {
         var l = g.get(a * 100000 + b); if (!l) continue;
@@ -896,12 +899,17 @@
     function open(k, s) {
       if (!active() || sock !== s || state.socket !== s || s.readyState !== 1 || !border) return;
       var t = new Translator(state.endpoint), w = new World();
-      var sp = { k: k, t: t, w: w, ws: null, sids: {}, shown: {}, held: {}, timer: null, cam: null };
+      var party = s.isParty() && !P.fullmapCalibrate; // (tests: a party found like a public server)
+      var sp = { k: k, t: t, w: w, ws: null, sids: {}, shown: {}, held: {}, timer: null, cam: null, cal: null, roam: false };
+      sp.send = function (u8) { send(sp, u8); };
       t.modern = true; t.injectNick = false; t.normalize = true; t.colorFor = sharedColor;
-      // a party only shifts the map: the frame from the border, like cell 2's
-      t.borderXf = function (b) {
+      // a party only shifts the map: the frame from the border, like cell 2's; public servers also
+      // mirror and stretch it per connection: found from the food it sees (the calibrator above),
+      // its packets kept in its own frame until then
+      if (party) t.borderXf = function (b) {
         return { a: 1, b: 0, c: 0, d: 1, sx: 1, sy: 1, tx: Math.round((border[0] + border[2]) / 2 - (b[0] + b[2]) / 2), ty: Math.round((border[1] + border[3]) / 2 - (b[1] + b[3]) / 2) };
       };
+      else { t.calibrate = true; sp.cal = new World(); sp.calSince = Date.now(); }
       t.onApp = function (payload) { // account pings: answered, or the server drops the connection
         Account.openEnvelope(payload, inflate).then(function (req) {
           if (req && req[1] && req[1][0] === 30 && req[30]) {
@@ -912,16 +920,33 @@
       };
       // spectate, free roam, then park over its part of the map (the mouse in our frame: the
       // translator turns it into this connection's)
-      t.onReady = function () {
-        setTimeout(function () { send(sp, new Uint8Array([1])); }, 300);
-        setTimeout(function () { send(sp, new Uint8Array([18])); }, 1300);
+      function park() {
+        if (sp.timer) return;
+        if (!sp.roam) { sp.roam = true; setTimeout(function () { send(sp, new Uint8Array([18])); }, 1000); }
         sp.timer = setInterval(function () {
           var R = mapRect(sock); if (!R) return;
           var tr = tileRect(R, k);
           send(sp, mouseTo((tr[0] + tr[2]) / 2, (tr[1] + tr[3]) / 2));
         }, 250);
+      }
+      // spectate (the top player, like our connections at first: where frames are found), then park
+      t.onReady = function () {
+        setTimeout(function () { send(sp, new Uint8Array([1])); }, 300);
+        if (!sp.cal) park();
       };
-      var ws = sp.ws = new RealWS("wss://" + state.endpoint + "?party_id=" + encodeURIComponent(state.party));
+      sp.calibrated = function (xf) {
+        var w0 = sp.cal;
+        if (!w0) return;
+        sp.cal = null;
+        t.setXf(xf);
+        w0.snapshot([]).forEach(function (p) {
+          xfPacket(p, xf);
+          w.apply(p);
+          if (p[0] === 16) { var up = cellUpdates(p); push(sp, up.cells.map(function (c) { return c.id; }), up.gone); }
+        });
+        park();
+      };
+      var ws = sp.ws = new RealWS("wss://" + state.endpoint + (party ? "?party_id=" + encodeURIComponent(state.party) : ""));
       ws.binaryType = "arraybuffer";
       ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
       ws.onmessage = function (e) {
@@ -930,6 +955,7 @@
         for (var i = 0; i < out.toServer.length; i++) ws.send(out.toServer[i]);
         for (var j = 0; j < out.toCore.length; j++) {
           var b = out.toCore[j];
+          if (sp.cal) { sp.cal.apply(b); continue; } // its own frame: kept until it's found
           if (b[0] === 18) { removeAll(sp); sp.sids = {}; }
           if (b[0] === 17 && b.length >= 9) { var cv = new DataView(b.buffer, b.byteOffset); sp.cam = [cv.getFloat32(1, true), cv.getFloat32(5, true)]; }
           w.apply(b);
@@ -974,7 +1000,7 @@
     // on in a party once cell 1 has its frame; again when that frame changes (a new cell-1
     // connection: Z with no other cell alive)
     setInterval(function () {
-      var s = state.socket, want = active() && s && s.readyState === 1 && s.isParty() && s.coreBorder ? s : null;
+      var s = state.socket, want = active() && s && s.readyState === 1 && s.coreBorder ? s : null;
       if (!want) { if (sock) stop(); return; }
       if (sock !== want || border !== want.coreBorder) start(want);
     }, 500);
@@ -982,6 +1008,8 @@
     function onCoreReset() { specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
     return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, COLS: COLS, ROWS: ROWS,
+      pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
+      framedWorlds: function () { return specs.filter(function (sp) { return sp && !sp.cal; }).map(function (sp) { return sp.w; }); },
       count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
       debug: function () {
         var R = mapRect(sock);
@@ -1501,8 +1529,8 @@
       h += '<div class="mp-row"><label><input type="checkbox" data-set="zoom"' + (settings.zoom ? " checked" : "") + "> Unlimited zoom</label>" +
         '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label>" +
         '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
-      h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). Parties only."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
-        '<span class="mp-small">' + (!settings.fullmap ? "parties only" : state.mode !== ":party" ? "only in a party" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators") + "</span></div>";
+      h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). On public servers they find their frame first, and a server may drop connections when one IP has many."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
+        '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";
