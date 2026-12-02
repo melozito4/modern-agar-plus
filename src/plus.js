@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -276,6 +276,7 @@
     for (var i = 0; i < ids.length; i += 4000) this._toCore(removalPacket(ids.slice(i, i + 4000)));
     this._toCore(new Uint8Array([20]));
     this.coreCells = {}; this.dead = {}; this.ownEver = {}; this.coreOwn = {};
+    if (state.socket === this) fullmap.onCoreReset();
     if (this.known) { this.known = {}; this.owner = {}; }
     if (!keep) return;
     var self = this;
@@ -382,6 +383,7 @@
   // a plain packet from the core to the cell being played
   GameSocket.prototype._sendPlain = function (u8) {
     var box = this.boxes[this.active] || this.boxes[0];
+    if (u8[0] === 16 && u8.length >= 13) u8 = mouseFix(u8);
     if (u8[0] === 16 && box && u8.length >= 13) box.lastMouse = new Uint8Array(u8.subarray(0, 13));
     this._sendTo(box, u8);
   };
@@ -486,6 +488,11 @@
   (function () { var list = boot.pending; boot.pending = []; list.forEach(function (p) { if (!p._closed) GameSocket.adopt(p); }); })();
   P.GameSocket = GameSocket;
 
+  function inflate(u8) {
+    var ds = new DecompressionStream("deflate");
+    return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+  }
+
   // ---------------------------------------------------------------- multibox
   // Late2016agar's: cell 2 on a second connection, Tab switches (and spawns a dead cell), the cell
   // not played heads for the last point the mouse gave it, Play is cell 1.
@@ -519,10 +526,6 @@
       if (!token2 || kicked2 || refused2 || !box || !box.t.ready || box.ws.readyState !== 1) return;
       box.ws.send(box.t.sendApp(Account.loginRequest(settings.account2, token2)));
       log("cell 2 login sent (" + settings.account2 + ")");
-    }
-    function inflate(u8) {
-      var ds = new DecompressionStream("deflate");
-      return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
     }
     function onApp2(box) {
       return function (payload) {
@@ -653,6 +656,251 @@
     u.boostsAt = now;
   }
 
+  // ---------------------------------------------------------------- full map
+  // Late2016agar's: in a party, 18 more connections spectate in free roam, each parked over its part
+  // of the map (3 columns x 6 rows of 4714 x 2357: a spectator is sent about 5000 x 2900 of the
+  // 14142 x 14142 map). Each one hands the core the cells of its part that our own connections
+  // aren't sent, under ids of its own (from 0xF0000000): the whole map on screen with the zoom out.
+  // Only what the core can show goes to it (the screen and half a screen around): it draws every
+  // cell it has. Parties only (on public servers each connection's map is mirrored and found by
+  // its food, and many connections from one IP get dropped).
+  var fullmap = P.fullmap = (function () {
+    var COLS = 3, ROWS = 6, SID0 = 0xF0000000;
+    var specs = [], sock = null, border = null, nextSid = SID0, sweepTimer = null;
+    function active() { return !!settings.fullmap; }
+    // the map in our frame (the core's: cell 1's first connection's border)
+    function mapRect() { return border; }
+    function tileRect(R, k) {
+      var w = (R[2] - R[0]) / COLS, h = (R[3] - R[1]) / ROWS, c = k % COLS, r = Math.floor(k / COLS);
+      return [R[0] + c * w, R[1] + r * h, R[0] + (c + 1) * w, R[1] + (r + 1) * h];
+    }
+    function inRect(v, x, y) { return x >= v[0] && x < v[2] && y >= v[1] && y < v[3]; }
+    // the part of the map our own connections are sent cells for: the rectangle their cells take
+    // up, cut to what the server sends them now (the view rectangle while playing; spectating,
+    // around the camera)
+    var ownRects = null, ownKey = "";
+    function tickKey() { return sock ? sock.boxes.map(function (b) { return b ? b.world.tick : -1; }).join(",") : ""; }
+    function coverage() {
+      var key = tickKey();
+      if (ownRects && key === ownKey) return ownRects;
+      var out = [], now = Date.now();
+      if (sock) sock.boxes.forEach(function (b) {
+        if (!b) return;
+        var cs = b.world.cells, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, n = 0;
+        for (var id in cs) {
+          var c = cs[id];
+          if (c.x < x0) x0 = c.x; if (c.x > x1) x1 = c.x;
+          if (c.y < y0) y0 = c.y; if (c.y > y1) y1 = c.y;
+          n++;
+        }
+        if (n < 3) return;
+        var v = b.t.view, cm = b.t.cam;
+        if (v && now - (b.t.viewAt || 0) < 1500) { x0 = Math.max(x0, v[0]); y0 = Math.max(y0, v[1]); x1 = Math.min(x1, v[2]); y1 = Math.min(y1, v[3]); }
+        else if (cm && now - (b.t.camAt || 0) < 1500) { x0 = Math.max(x0, cm[0] - 2500); y0 = Math.max(y0, cm[1] - 1450); x1 = Math.min(x1, cm[0] + 2500); y1 = Math.min(y1, cm[1] + 1450); }
+        if (x1 > x0 && y1 > y0) out.push([x0, y0, x1, y1]);
+      });
+      ownRects = out; ownKey = key;
+      return out;
+    }
+    // our connections' cells on a grid (rebuilt when they update), to find one near a point
+    var GRID = 200, ownGrid = null, ownGridKey = "";
+    function gridOfOwn() {
+      var key = tickKey();
+      if (ownGrid && key === ownGridKey) return ownGrid;
+      var g = new Map();
+      if (sock) sock.boxes.forEach(function (b) {
+        if (!b) return;
+        for (var id in b.world.cells) {
+          var c = b.world.cells[id], k = Math.floor(c.x / GRID) * 100000 + Math.floor(c.y / GRID);
+          var l = g.get(k); if (!l) g.set(k, l = []);
+          l.push(c);
+        }
+      });
+      ownGrid = g; ownGridKey = key;
+      return g;
+    }
+    // Does one of our connections show this cell already? Well inside its area (more than DEEP from
+    // the edge): yes. Near the edge (it moves every tick) only when one of ours has this cell.
+    var DEEP = 150;
+    function mainSees(x, y, size) {
+      var R = coverage(), i;
+      for (i = 0; i < R.length; i++) {
+        var r = R[i];
+        if (x >= r[0] + DEEP && x <= r[2] - DEEP && y >= r[1] + DEEP && y <= r[3] - DEEP) return true;
+      }
+      var g = gridOfOwn(), tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID);
+      var gx = Math.floor(x / GRID), gy = Math.floor(y / GRID);
+      for (var a = gx - n; a <= gx + n; a++) for (var b = gy - n; b <= gy + n; b++) {
+        var l = g.get(a * 100000 + b); if (!l) continue;
+        for (i = 0; i < l.length; i++) {
+          var c = l[i];
+          if (Math.abs(c.x - x) <= tol && Math.abs(c.y - y) <= tol && Math.abs(c.size - size) <= ds) return true;
+        }
+      }
+      return false;
+    }
+    // mainSees held for at least HOLD ms once it changes for a cell (at the edge it went back and
+    // forth from one update to the next: the cell blinked)
+    var HOLD = 300;
+    function seenByUs(sp, sid, c, now) {
+      var v = mainSees(c.x, c.y, c.size), held = sp.held, h = held[sid];
+      if (!h) { held[sid] = { v: v, at: now }; return v; }
+      if (v !== h.v) { if (now - h.at < HOLD) return h.v; h.v = v; h.at = now; }
+      return v;
+    }
+    // a cell record for the core: full the first time, position and size after
+    function record(w, sid, c, full) {
+      var fl = (c.flags || 0) | (full ? 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0) : 0);
+      w.u32(sid).u32(c.x | 0).u32(c.y | 0).u8(c.size & 255).u8((c.size >> 8) & 255).u8(fl);
+      if (full) {
+        w.bytes(c.rgb || [128, 128, 128]);
+        if (fl & 0x04) w.bytes(c.skin).u8(0);
+        if (fl & 0x08) w.bytes(c.name).u8(0);
+      }
+    }
+    // the core's view (the last frame drawn) and half a screen around it
+    function inCoreView(x, y, size) {
+      var cv = zoom.canvas, cam = zoom.cam, s = zoom.s;
+      if (!cv || !cam || !(s > 0) || performance.now() - (zoom.at || 0) > 1000) return true;
+      var hw = cv.width / s, hh = cv.height / s; // half the view, plus half a screen each side
+      return Math.abs(x - cam[0]) <= hw + size && Math.abs(y - cam[1]) <= hh + size;
+    }
+    // what spectator sp hands the core for these of its cells (ids), and the ones it lost (gone);
+    // sweep: only cells that come or go (moving ones go with their updates)
+    function push(sp, ids, gone, sweep) {
+      if (!sock || sock.readyState !== 1 || state.socket !== sock) return;
+      var R = mapRect(sock); if (!R) return;
+      var tile = tileRect(R, sp.k), w = new Writer().u8(16).u8(0).u8(0), out = [], any = false, now = performance.now();
+      (gone || []).forEach(function (id) {
+        var sid = sp.sids[id];
+        if (sid !== undefined && sp.shown[sid]) { out.push(sid); delete sp.shown[sid]; }
+        if (sid !== undefined) delete sp.held[sid];
+        delete sp.sids[id];
+      });
+      ids.forEach(function (id) {
+        var c = sp.w.cells[id]; if (!c) return;
+        var sid = sp.sids[id];
+        if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
+        var want = inRect(tile, c.x, c.y) && inCoreView(c.x, c.y, c.size) && !seenByUs(sp, sid, c, now);
+        if (want) { if (sweep && sp.shown[sid]) return; record(w, sid, c, !sp.shown[sid]); sp.shown[sid] = 1; any = true; }
+        else if (sp.shown[sid]) { out.push(sid); delete sp.shown[sid]; }
+      });
+      if (!any && !out.length) return;
+      w.u32(0).u8(out.length & 255).u8(out.length >> 8);
+      out.forEach(function (sid) { w.u32(sid); });
+      sock._toCore(w.out());
+    }
+    function removeAll(sp) {
+      var out = Object.keys(sp.shown).map(Number);
+      sp.shown = {}; sp.held = {};
+      if (out.length && sock && sock.readyState === 1 && state.socket === sock) sock._toCore(removalPacket(out));
+    }
+    function send(sp, u8) {
+      if (!sp.ws || sp.ws.readyState !== 1) return;
+      var out = sp.t.fromCore(u8);
+      for (var i = 0; i < out.toServer.length; i++) sp.ws.send(out.toServer[i]);
+    }
+    function mouseTo(x, y) {
+      var a = new Uint8Array(13), dv = new DataView(a.buffer);
+      a[0] = 16; dv.setInt32(1, Math.round(x), true); dv.setInt32(5, Math.round(y), true);
+      return a;
+    }
+    function open(k, s) {
+      if (!active() || sock !== s || state.socket !== s || s.readyState !== 1 || !border) return;
+      var t = new Translator(state.endpoint), w = new World();
+      var sp = { k: k, t: t, w: w, ws: null, sids: {}, shown: {}, held: {}, timer: null, cam: null };
+      t.modern = true; t.injectNick = false; t.normalize = true; t.colorFor = sharedColor;
+      // a party only shifts the map: the frame from the border, like cell 2's
+      t.borderXf = function (b) {
+        return { a: 1, b: 0, c: 0, d: 1, sx: 1, sy: 1, tx: Math.round((border[0] + border[2]) / 2 - (b[0] + b[2]) / 2), ty: Math.round((border[1] + border[3]) / 2 - (b[1] + b[3]) / 2) };
+      };
+      t.onApp = function (payload) { // account pings: answered, or the server drops the connection
+        Account.openEnvelope(payload, inflate).then(function (req) {
+          if (req && req[1] && req[1][0] === 30 && req[30]) {
+            var ping = pbDecode(req[30][0]);
+            if (sp.ws && sp.ws.readyState === 1) sp.ws.send(t.sendApp(Account.pong(ping[1] ? ping[1][0] : 0)));
+          }
+        }).catch(function () {});
+      };
+      // spectate, free roam, then park over its part of the map (the mouse in our frame: the
+      // translator turns it into this connection's)
+      t.onReady = function () {
+        setTimeout(function () { send(sp, new Uint8Array([1])); }, 300);
+        setTimeout(function () { send(sp, new Uint8Array([18])); }, 1300);
+        sp.timer = setInterval(function () {
+          var R = mapRect(sock); if (!R) return;
+          var tr = tileRect(R, k);
+          send(sp, mouseTo((tr[0] + tr[2]) / 2, (tr[1] + tr[3]) / 2));
+        }, 250);
+      };
+      var ws = sp.ws = new RealWS("wss://" + state.endpoint + "?party_id=" + encodeURIComponent(state.party));
+      ws.binaryType = "arraybuffer";
+      ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
+      ws.onmessage = function (e) {
+        var out;
+        try { out = t.fromServer(e.data); } catch (err) { return; }
+        for (var i = 0; i < out.toServer.length; i++) ws.send(out.toServer[i]);
+        for (var j = 0; j < out.toCore.length; j++) {
+          var b = out.toCore[j];
+          if (b[0] === 18) { removeAll(sp); sp.sids = {}; }
+          if (b[0] === 17 && b.length >= 9) { var cv = new DataView(b.buffer, b.byteOffset); sp.cam = [cv.getFloat32(1, true), cv.getFloat32(5, true)]; }
+          w.apply(b);
+          if (b[0] === 16) {
+            var up = cellUpdates(b);
+            push(sp, up.cells.map(function (c) { return c.id; }), up.gone);
+          }
+        }
+      };
+      ws.onclose = function () {
+        clearInterval(sp.timer);
+        removeAll(sp);
+        if (specs[k] !== sp) return;
+        specs[k] = null;
+        setTimeout(function () { if (!specs[k] && sock === s) open(k, s); }, 3000); // dropped: again in a moment
+      };
+      specs[k] = sp;
+      log("full map: spectator", k + 1, "of", COLS * ROWS);
+    }
+    function start(s) {
+      stop();
+      sock = s; border = s.coreBorder;
+      for (var k = 0; k < COLS * ROWS; k++) (function (k) { setTimeout(function () { open(k, s); }, k * 150); })(k);
+      // cells that don't move (food) aren't in updates: every 50 ms each spectator checks all of its
+      // cells again (our views and the screen move over them)
+      sweepTimer = setInterval(function () {
+        specs.forEach(function (sp) { if (sp) push(sp, Object.keys(sp.w.cells).map(Number), null, true); });
+      }, 50);
+    }
+    function stop() {
+      clearInterval(sweepTimer); sweepTimer = null;
+      var old = specs; specs = [];
+      old.forEach(function (sp) {
+        if (!sp) return;
+        clearInterval(sp.timer);
+        removeAll(sp);
+        sp.ws.onclose = sp.ws.onmessage = null;
+        try { sp.ws.close(); } catch (e) {}
+      });
+      sock = null; border = null;
+    }
+    // on in a party once cell 1 has its frame; again when that frame changes (a new cell-1
+    // connection: Z with no other cell alive)
+    setInterval(function () {
+      var s = state.socket, want = active() && s && s.readyState === 1 && s.isParty() && s.coreBorder ? s : null;
+      if (!want) { if (sock) stop(); return; }
+      if (sock !== want || border !== want.coreBorder) start(want);
+    }, 500);
+    // the core was cleared: what the spectators showed is gone
+    function onCoreReset() { specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
+    function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
+    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, COLS: COLS, ROWS: ROWS,
+      count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
+      debug: function () {
+        var R = mapRect(sock);
+        return specs.map(function (sp) { return sp && { k: sp.k, cam: sp.cam, tile: R && tileRect(R, sp.k), cells: Object.keys(sp.w.cells).length, shown: Object.keys(sp.shown).length }; });
+      } };
+  })();
+
   // ---------------------------------------------------------------- server list
   var servers = P.servers = (function () {
     var list = [], key = "", scanning = false, probeQ = [], probing = false, note = "";
@@ -727,7 +975,32 @@
 
   // ---------------------------------------------------------------- canvas: frame rate, zoom, ring
   var fps = P.fps = { frames: 0, value: 0, rings: 0 };
-  var zoom = P.zoom = { extra: 1, goal: 1, cam: null, s: 1, natural: 0 };
+  // applied: our zoom factor in the last frame drawn (1 = the core's own view); s, cam: the scale
+  // and camera the world was drawn with; canvas: the core's
+  var zoom = P.zoom = { extra: 1, goal: 1, cam: null, s: 1, natural: 0, applied: 1, canvas: null };
+
+  // The mouse with our zoom. The core turns the cursor into a point of the map with its own scale
+  // (measured: at zoom 0.2 the point it sent was 5x closer to the centre than the cursor), so far
+  // from the centre the cell went somewhere else. Like the 2016 client: the point under the cursor,
+  // from the scale and camera the last frame was drawn with.
+  var cursor = P.cursor = { x: 0, y: 0, at: 0 };
+  window.addEventListener("mousemove", function (e) { cursor.x = e.clientX; cursor.y = e.clientY; cursor.at = performance.now(); }, true);
+  function mouseFix(u8) {
+    var e = zoom.applied, cv = zoom.canvas, cam = zoom.cam;
+    if (e === 1 || !cv || !cam || !(zoom.s > 0)) return u8;
+    var out = new Uint8Array(u8), dv = new DataView(out.buffer), p;
+    if (cursor.at) {
+      var r = cv.getBoundingClientRect();
+      if (!r.width || !r.height) return u8;
+      var px = (cursor.x - r.left) * cv.width / r.width, py = (cursor.y - r.top) * cv.height / r.height;
+      p = [cam[0] + (px - cv.width / 2) / zoom.s, cam[1] + (py - cv.height / 2) / zoom.s];
+    } else { // no cursor yet: the core's point, at our scale
+      p = [cam[0] + (dv.getInt32(1, true) - cam[0]) / e, cam[1] + (dv.getInt32(5, true) - cam[1]) / e];
+    }
+    dv.setInt32(1, Math.round(p[0]), true); dv.setInt32(5, Math.round(p[1]), true);
+    return out;
+  }
+  P.mouseFix = mouseFix;
   var ring = P.ring = { targets: null, matched: 0 };
   var PINK = "#ff4fb4";
   P.beforeFrame = [];
@@ -822,6 +1095,7 @@
     function okScale(v) { return v > 0.001 && v < 100; }
     function zoomStart() {
       zoomFrame = false;
+      zoom.applied = 1;
       var F = f64();
       if (!F) return;
       zoomStep();
@@ -839,7 +1113,24 @@
       if (e === 1) return;
       zoomNat = [F[zoomAddr[0]], F[zoomAddr[1]]];
       F[zoomAddr[0]] = zoomNat[0] * e; F[zoomAddr[1]] = zoomNat[1] * e;
-      zoomSet = true;
+      zoomSet = true; zoom.applied = e;
+    }
+    // The background grid: the core draws it before the world, in screen space (scale(natural),
+    // translate(-its phase), fillRect with a 50-unit pattern over the screen plus one square), so
+    // it kept the core's own scale. With our zoom: the same, scaled by it around the screen's
+    // centre (where the camera is), over the whole screen. Squares under 8 px fade, under 2.5 px
+    // there's no grid (a grey wash).
+    function gridFill(ctx, fr, w) {
+      var e = zoom.applied, m = ctx.getTransform(), W = ctx.canvas.width, H = ctx.canvas.height;
+      var G = w - W / m.a, px = G > 1 && G < 1000 ? G * m.a * e : 50;
+      if (px < 2.5) return;
+      ctx.save();
+      if (px < 8) ctx.globalAlpha *= (px - 2.5) / 5.5;
+      ctx.setTransform(e, 0, 0, e, W / 2 * (1 - e), H / 2 * (1 - e));
+      ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+      var M = ctx.getTransform();
+      fr.call(ctx, -M.e / M.a, -M.f / M.d, W / M.a, H / M.d);
+      ctx.restore();
     }
     function zoomRestore() {
       if (!zoomSet) return;
@@ -860,9 +1151,13 @@
     boot.contexts.forEach(function (c) { boot.onContext(c.ctx, c.canvas); });
     function hook(ctx, canvas) {
       ctx.__maplus = true;
-      if (canvas && canvas.id === "canvas" && !mainCtx) mainCtx = ctx;
+      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; }
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
-      var sc = ctx.scale, tr = ctx.translate;
+      var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect;
+      ctx.fillRect = function (x, y, w) {
+        if (zoomSet && ctx === mainCtx && ctx.fillStyle instanceof CanvasPattern) return gridFill(ctx, fr, w);
+        return fr.apply(ctx, arguments);
+      };
       var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
       ctx.translate = function (x, y) {
         if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; }
@@ -1056,6 +1351,8 @@
       h += "</div>";
       h += '<div class="mp-row"><label><input type="checkbox" data-set="zoom"' + (settings.zoom ? " checked" : "") + "> Unlimited zoom</label>" +
         '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label></div>";
+      h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). Parties only."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
+        '<span class="mp-small">' + (!settings.fullmap ? "parties only" : state.mode !== ":party" ? "only in a party" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators") + "</span></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";
