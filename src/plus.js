@@ -84,7 +84,13 @@
         try {
           var f = pbDecode(new Uint8Array(body.buffer ? body.buffer.slice(body.byteOffset || 0, (body.byteOffset || 0) + body.byteLength) : body));
           var ri = f[1] && pbDecode(f[1][0]);
-          if (ri) { state.region = pbStr(ri[1] && ri[1][0]) || state.region; state.mode = pbStr(ri[2] && ri[2][0]) || state.mode; }
+          if (ri) {
+            // createToken sends "EU-London:party" as the region
+            var rg = pbStr(ri[1] && ri[1][0]), md = pbStr(ri[2] && ri[2][0]);
+            if (rg.indexOf(":") >= 0) { var sp = P.splitRegionMode(rg); rg = sp.region; md = md || sp.mode; }
+            if (rg) state.region = rg;
+            if (md) state.mode = md;
+          }
         } catch (e) {}
         var pk = state.pick;
         if (/findServer/.test(url) && pk && pk.region === state.region && pk.mode === state.mode) {
@@ -755,8 +761,11 @@
     function frame(cb, t) {
       fps.frames++;
       ring.targets = settings.ring ? ringTargets() : null;
-      ring.matched = 0; worldSet = 0;
-      try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; }
+      ring.matched = 0;
+      // unlimited zoom: the core draws a canvas 1/e times bigger (see fakeSize), shown at e
+      var e = zoomNow();
+      if (e !== 1 && mainCtx) mainCtx.setTransform(e, 0, 0, e, 0, 0);
+      try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; if (e !== 1 && mainCtx) mainCtx.setTransform(1, 0, 0, 1, 0, 0); }
     }
     var chan = new MessageChannel();
     chan.port1.onmessage = function () {
@@ -774,10 +783,26 @@
       return 0;
     };
 
-    // The core's world transform: save, translate(w/2, h/2), scale(s, s), translate(-camX, -camY).
-    // Unlimited zoom multiplies that scale by zoom.extra (the wheel changes it instead of the
-    // core's zoom), and the mouse the core sends is put back where it really points.
-    var worldSet = 0;
+    // Unlimited zoom. The core zooms out only so far, and it only draws what fits its canvas. Its
+    // canvas (#canvas) reports a size 1/e times the real one to the core (canvas.width/height,
+    // read by its glue every frame), each frame is drawn under setTransform(e), and the mouse the
+    // core sends is put back where it really points (the core maps the mouse with the real pixel
+    // ratio). The wheel: the core's own zoom first; past its limit (it stops moving), ours.
+    var mainCtx = null, mainCanvas = null;
+    function zoomNow() { return settings.zoom && mainCanvas ? zoom.extra : 1; }
+    function fakeSize(canvas) {
+      var proto = HTMLCanvasElement.prototype, dw = Object.getOwnPropertyDescriptor(proto, "width"), dh = Object.getOwnPropertyDescriptor(proto, "height");
+      if (!dw || !dh) return;
+      mainCanvas = canvas;
+      Object.defineProperty(canvas, "width", { configurable: true,
+        get: function () { var w = dw.get.call(this), e = zoomNow(); return e === 1 ? w : Math.round(w / e); },
+        set: function (v) { dw.set.call(this, v); } });
+      Object.defineProperty(canvas, "height", { configurable: true,
+        get: function () { var h = dh.get.call(this), e = zoomNow(); return e === 1 ? h : Math.round(h / e); },
+        set: function (v) { dh.set.call(this, v); } });
+      zoom.realW = function () { return dw.get.call(canvas); };
+      zoom.realH = function () { return dh.get.call(canvas); };
+    }
     function ringTargets() {
       var s = state.socket;
       if (!s || s.readyState !== 1 || !s.boxes[1] || !s.boxes[0]) return null;
@@ -789,25 +814,24 @@
     var getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type) {
       var ctx = getContext.apply(this, arguments);
-      if (type === "2d" && ctx && !ctx.__maplus && String(new Error().stack || "").indexOf("agario.core") >= 0) hook(ctx);
+      if (type === "2d" && ctx && !ctx.__maplus && String(new Error().stack || "").indexOf("agario.core") >= 0) hook(ctx, this);
       return ctx;
     };
-    function hook(ctx) {
+    function hook(ctx, canvas) {
       ctx.__maplus = true;
+      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; fakeSize(canvas); }
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
       var sc = ctx.scale, tr = ctx.translate;
       var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, pendingRing = null, ringDepth = -1;
       ctx.translate = function (x, y) {
-        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; worldSet = 1; }
+        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; }
         lastTr = [x, y];
         return tr.call(ctx, x, y);
       };
       ctx.scale = function (a, b) {
         var cw = ctx.canvas.width, ch = ctx.canvas.height;
         if (lastTr && Math.abs(lastTr[0] - cw / 2) < 2 && Math.abs(lastTr[1] - ch / 2) < 2 && a === b) {
-          lastTr = null; afterScale = true; zoom.s = a;
-          var e = settings.zoom ? zoom.extra : 1;
-          return sc.call(ctx, a * e, b * e);
+          lastTr = null; afterScale = true; zoom.s = a; zoom.at = performance.now();
         }
         lastTr = null;
         return sc.call(ctx, a, b);
@@ -848,23 +872,41 @@
     // loaded after the core already drew (tests, a slow update check): its canvas hooked now
     P.hookCanvas = function () {
       var c = document.getElementById("canvas"), ctx = c && getContext.call(c, "2d");
-      if (ctx && !ctx.__maplus) hook(ctx);
+      if (ctx && !ctx.__maplus) hook(ctx, c);
       return !!ctx;
     };
+    // The core put the mouse at x = cam + (px - W'/2) / s for a pixel px of its (bigger) canvas
+    // W' = W / e, but that pixel shows the point cam + (px / e - W'/2) / s.
+    zoom.mouseFix = true;
     zoom.fixMouse = function (u8) {
-      var e = settings.zoom ? zoom.extra : 1;
-      if (e === 1 || !zoom.cam) return;
-      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), cx = zoom.cam[0], cy = zoom.cam[1];
-      dv.setInt32(1, Math.round(cx + (dv.getInt32(1, true) - cx) / e), true);
-      dv.setInt32(5, Math.round(cy + (dv.getInt32(5, true) - cy) / e), true);
+      var e = zoomNow();
+      if (e === 1 || !zoom.cam || !zoom.mouseFix) return;
+      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), cx = zoom.cam[0], cy = zoom.cam[1], s = zoom.s || 1;
+      var W2 = zoom.realW() / e / 2, H2 = zoom.realH() / e / 2;
+      dv.setInt32(1, Math.round(cx + (dv.getInt32(1, true) - cx) / e + W2 * (1 / e - 1) / s), true);
+      dv.setInt32(5, Math.round(cy + (dv.getInt32(5, true) - cy) / e + H2 * (1 / e - 1) / s), true);
     };
-    // the wheel over the game: our zoom (0.9 a notch), from 25x out to 4x in
-    window.addEventListener("wheel", function (ev) {
-      if (!settings.zoom || !ev.target || ev.target.id !== "canvas") return;
-      ev.stopImmediatePropagation(); ev.preventDefault();
-      var d = ev.deltaY > 0 ? 0.9 : ev.deltaY < 0 ? 1 / 0.9 : 1;
-      zoom.extra = Math.max(0.04, Math.min(4, zoom.extra * d));
-    }, { capture: true, passive: false });
+    // the wheel: the site gives it to the core with core.playerZoom (body.onmousewheel)
+    var pendingOut = null;
+    function onWheel(ev) {
+      if (!settings.zoom || !mainCanvas) return;
+      var t = ev.target;
+      if (t !== mainCanvas && t !== document.body && t !== document.documentElement) return;
+      var out = (ev.deltaY !== undefined ? ev.deltaY > 0 : ev.wheelDelta < 0);
+      if (out) {
+        if (zoom.extra < 1) { ev.stopImmediatePropagation(); zoom.extra = Math.max(0.05, zoom.extra * 0.9); return; }
+        // the core's own zoom first: if it doesn't move, it's at its limit and ours starts
+        if (!pendingOut) {
+          var s0 = zoom.s;
+          pendingOut = setTimeout(function () { pendingOut = null; if (zoom.s >= s0 * 0.995 && zoom.extra === 1) zoom.extra = 0.9; }, 250);
+        }
+      } else if (zoom.extra < 1) {
+        ev.stopImmediatePropagation();
+        zoom.extra = Math.min(1, zoom.extra / 0.9);
+        if (zoom.extra > 0.99) zoom.extra = 1;
+      }
+    }
+    window.addEventListener("mousewheel", onWheel, true);
   })();
 
   // ---------------------------------------------------------------- keys
