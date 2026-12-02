@@ -558,7 +558,10 @@
     if (!Bk) return;
     var W0 = B0[2] - B0[0], H0 = B0[3] - B0[1], Wk = Bk[2] - Bk[0], Hk = Bk[3] - Bk[1];
     var scale = function (a) { return a ? [W0 / Wk, H0 / Hk] : [W0 / Hk, H0 / Wk]; };
-    var xf = known.length >= 20 && raw.length >= 20 ? fitFrames(known, raw, 20, scale) : null;
+    // matches needed: 20, fewer when ours see less (a small cell sees ~15 pieces of food: the
+    // frame was never found then); still at least 8, and 3 times the next orientation's
+    var need = Math.min(20, Math.max(8, Math.floor(known.length * 0.5)));
+    var xf = known.length >= 12 && raw.length >= 12 ? fitFrames(known, raw, need, scale) : null;
     if (!xf) { seekFrame(s, p, scale); return; }
     if (p.seek) { p.seek = null; if (!p.send) { p.roam = false; s._sendTo(p, new Uint8Array([19])); } } // a spectator stays in free roam
     log("frame found for " + (p.send ? "spectator " + (p.k + 1) : "cell " + (p.idx + 1)) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
