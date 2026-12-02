@@ -1,0 +1,1109 @@
+/*
+ * Modern Agar Plus: the page part. Needs src/proto.js (window.MAPlus) first.
+ *
+ * Today's core (agario.core.wasm) opens its game socket with `new WebSocket(url)`. That socket is
+ * ours (GameSocket): behind it are one or two real connections to the server ("boxes": cell 1 and,
+ * with multibox, cell 2), and we play the server for the core (CoreLink): our own 241 and key, the
+ * packets of both connections merged into one stream (Late2016agar's mergeForCore, aliasIds,
+ * dedupeBoxes, frames), re-encrypted for the core. What the core sends goes to the cell being played.
+ */
+(function () {
+  "use strict";
+  var P = window.MAPlus;
+  if (!P || window.__maplusPage) return;
+  window.__maplusPage = true;
+
+  var CFG = P.CFG, Translator = P.Translator, CoreLink = P.CoreLink, World = P.World, Writer = P.Writer;
+  var Account = P.Account, pbDecode = P.pbDecode, pbStr = P.pbStr;
+  var xfPacket = P.xfPacket, xfInv = P.xfInv, fitFrames = P.fitFrames, XF_MATS = P.XF_MATS;
+  var aliasIds = P.aliasIds, mergeForCore = P.mergeForCore, dedupeBoxes = P.dedupeBoxes, findGhosts = P.findGhosts;
+  var cellUpdates = P.cellUpdates, removalPacket = P.removalPacket, readBoard = P.readBoard;
+
+  var DEBUG = /[?&]maplus_debug=1/.test(location.search);
+  var log = function () { if (DEBUG) console.log.apply(console, ["[maplus]"].concat([].slice.call(arguments))); };
+  var warn = function () { console.warn.apply(console, ["[maplus]"].concat([].slice.call(arguments))); };
+  var RealWS = window.__maplusRealWS || window.WebSocket;
+  var state = P.state = { socket: null, region: null, mode: null, endpoint: null, party: null, pick: null, coreUrl: null };
+
+  // ---------------------------------------------------------------- settings
+  // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
+  var KEY = "maplus_settings", UNCAPPED = 100000;
+  var settings = P.settings = {
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true,
+    keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
+  };
+  try {
+    var saved = JSON.parse(localStorage.getItem(KEY) || "null");
+    if (saved) for (var k in saved) {
+      if (k === "keys" && saved.keys) { for (var kk in saved.keys) if (kk in settings.keys) settings.keys[kk] = saved.keys[kk]; }
+      else if (k in settings) settings[k] = saved[k];
+    }
+  } catch (e) {}
+  function saveSettings() { try { localStorage.setItem(KEY, JSON.stringify(settings)); } catch (e) {} }
+
+  // ---------------------------------------------------------------- master
+  function masterPost(path, body) {
+    return fetch(CFG.master + "/" + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream", "x-client-version": String(CFG.clientVersion), "x-support-proto-version": CFG.supportProtoHeader },
+      body: body
+    }).then(function (r) { return r.text().then(function (t) { if (!r.ok) throw new Error(path + " HTTP " + r.status); return JSON.parse(t); }); });
+  }
+  function endpointOf(j) {
+    if (!j || !j.endpoints || !j.endpoints.https || j.endpoints.https === "0.0.0.0:0") throw new Error("no endpoint");
+    return j.endpoints.https;
+  }
+
+  // The site's own findServer / getToken (XHR): region and mode come from their bodies; a server
+  // picked in our list answers findServer while region and mode stay the same.
+  (function () {
+    var open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, url) { this.__maplusUrl = String(url || ""); return open.apply(this, arguments); };
+    XMLHttpRequest.prototype.send = function (body) {
+      var url = this.__maplusUrl || "";
+      if (/\/v4\/(findServer|findServerWithFriends|getToken|createToken)$/.test(url) && body) {
+        try {
+          var f = pbDecode(new Uint8Array(body.buffer ? body.buffer.slice(body.byteOffset || 0, (body.byteOffset || 0) + body.byteLength) : body));
+          var ri = f[1] && pbDecode(f[1][0]);
+          if (ri) { state.region = pbStr(ri[1] && ri[1][0]) || state.region; state.mode = pbStr(ri[2] && ri[2][0]) || state.mode; }
+        } catch (e) {}
+        var pk = state.pick;
+        if (/findServer/.test(url) && pk && pk.region === state.region && pk.mode === state.mode) {
+          log("findServer answered with the picked server", pk.ep);
+          var xhr = this, resp = JSON.stringify({ endpoints: { http: pk.ep, https: pk.ep }, status: "ok" });
+          Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
+          Object.defineProperty(xhr, "status", { value: 200, configurable: true });
+          Object.defineProperty(xhr, "responseText", { value: resp, configurable: true });
+          Object.defineProperty(xhr, "response", { value: resp, configurable: true });
+          setTimeout(function () {
+            try { if (xhr.onreadystatechange) xhr.onreadystatechange(new Event("readystatechange")); } catch (e) {}
+            xhr.dispatchEvent(new Event("load")); xhr.dispatchEvent(new Event("loadend"));
+          }, 0);
+          return;
+        }
+      }
+      return send.apply(this, arguments);
+    };
+  })();
+
+  // ---------------------------------------------------------------- skins (cell 2's panel)
+  var CONFIG_BASE = "https://configs-web.agario.miniclippt.com/live/v15/";
+  var CUSTOM_SKINS = "https://configs.agario.miniclippt.com/live/custom_skins/";
+  var skins = { book: new P.SkinBook(), names: {}, xpTable: null, ready: false };
+  var skinsP = null;
+  function loadSkins() {
+    if (skinsP) return skinsP;
+    skinsP = fetch(CFG.master + "/getLatestID").then(function (r) { return r.text(); }).then(function (cid) {
+      cid = String(cid).trim().split("\n")[0];
+      return Promise.all([
+        fetch(CONFIG_BASE + cid + "/GameConfiguration.json").then(function (r) { return r.json(); }),
+        fetch(CONFIG_BASE + cid + "/checksums/_manifestBase.json").then(function (r) { return r.json(); }).catch(function () { return { assets: [] }; }),
+        fetch(CONFIG_BASE + cid + "/en_client_text.json").then(function (r) { return r.json(); }).catch(function () { return null; }),
+        cid
+      ]);
+    }).then(function (v) {
+      var manifest = {};
+      (v[1].assets || []).forEach(function (a) { manifest[a.id] = a.base; });
+      var gc = v[0].gameConfig || {};
+      skins.book.load(gc, CONFIG_BASE, manifest, v[3]);
+      skins.xpTable = gc["Gameplay - XP to Level"] || null;
+      var t = v[2] && (v[2].texts || v[2]);
+      if (t && typeof t === "object") for (var k in t) if (typeof t[k] === "string") skins.names[k] = t[k];
+      skins.ready = true;
+    }).catch(function (e) { warn("skin config", e); });
+    return skinsP;
+  }
+
+  // ---------------------------------------------------------------- the core's socket
+  function isGameUrl(url) {
+    return /^wss?:\/\//.test(url) && /miniclippt\.com\//.test(url) && !/webbouncer/.test(url);
+  }
+  function bareEndpoint(url) { return String(url).replace(/^wss?:\/\//, "").replace(/\?.*$/, ""); }
+  function partyOf(url) { var m = /[?&]party_id=([^&]+)/.exec(url); return m ? decodeURIComponent(m[1]) : null; }
+  function sharedColor(pid, rgb) { var tb = state.pidColors || (state.pidColors = {}); return tb[pid] || (tb[pid] = rgb); }
+  var IDENTITY = function () { return { a: 1, b: 0, c: 0, d: 1, sx: 1, sy: 1, tx: 0, ty: 0 }; };
+
+  function GameSocket(url) {
+    var self = this;
+    this.url = url; this.protocol = ""; this.extensions = ""; this.bufferedAmount = 0;
+    this.binaryType = "arraybuffer"; this.readyState = 0;
+    this.onopen = this.onmessage = this.onclose = this.onerror = null;
+    this._ls = {};
+    this.link = new CoreLink(url);
+    this.boxes = []; this.active = 0;
+    this.coreBorder = null;   // the core's frame: the first cell-1 connection's (raw border)
+    this.coreCells = {};      // ids the core has now (for a reset)
+    this.coreOwn = {}; this.ownEver = {}; this.dead = {};
+    this.known = null; this.owner = null;
+    this.login1 = null;       // the core's last login (102 type 10): sent again on a new cell-1 connection
+    state.socket = this; state.coreUrl = url; state.endpoint = bareEndpoint(url); state.party = partyOf(url);
+    state.pidColors = {};
+    if (state.party) state.mode = ":party";
+    this._newBox(0);
+  }
+  GameSocket.CONNECTING = 0; GameSocket.OPEN = 1; GameSocket.CLOSING = 2; GameSocket.CLOSED = 3;
+  GameSocket.prototype.isParty = function () { return !!state.party; };
+  GameSocket.prototype.fullUrl = function () {
+    // a second connection doesn't carry the first one's captcha token
+    return "wss://" + state.endpoint + (state.party ? "?party_id=" + encodeURIComponent(state.party) : "");
+  };
+
+  // a connection to the server: socket + translator + its world (core frame)
+  GameSocket.prototype._newBox = function (idx, opts) {
+    var self = this, t = new Translator(state.endpoint), world = new World();
+    opts = opts || {};
+    t.modern = true; t.injectNick = false; t.normalize = true; t.colorFor = sharedColor;
+    var box = { idx: idx, t: t, world: world, ws: null, wasAlive: false, ids: { alias: {}, claimed: {} }, born: Date.now() };
+    box.own = function () { return t.ownIds.map(function (id) { var c = box.ids.alias[id]; return c === undefined ? id : c; }); };
+    t.lbOther = function (pid) { var ob = self.boxes[1 - idx]; return !!(ob && ob.t.playerId && ob.t.playerId === pid); };
+    // its frame: the first cell-1 connection's frame is the core's; in a party the others only
+    // shift (border centres); on public servers they mirror too and wait for theirs (fitFrames)
+    t.borderXf = function (b) {
+      if (!self.coreBorder) { self.coreBorder = b.slice(); return IDENTITY(); }
+      var c = self.coreBorder;
+      return { a: 1, b: 0, c: 0, d: 1, sx: 1, sy: 1, tx: Math.round((c[0] + c[2]) / 2 - (b[0] + b[2]) / 2), ty: Math.round((c[1] + c[3]) / 2 - (b[1] + b[3]) / 2) };
+    };
+    if (this.coreBorder && !this.isParty()) { t.calibrate = true; box.cal = new World(); box.calSince = Date.now(); }
+    if (idx === 0) { t.appToCore = true; t.onApp = function () {}; }
+    t.onCaptcha = function () { warn("the server asked for a captcha (cell " + (idx + 1) + ")"); };
+    t.onReady = function (res) {
+      if (t.calibrate) t.fromCore(new Uint8Array([1])).toServer.forEach(function (p) { res.toServer.push(p); }); // look at the top player, like the others
+      if (idx === 0 && !self.link.ready) self._fire("message", { type: "message", data: self.link.hello(t.serverVersion).buffer });
+      if (idx === 0 && self.login1 && opts.restart) res.toServer.push(t.sendApp(self.login1));
+      if (opts.onReady) opts.onReady(t, res);
+    };
+    var full = idx === 0 && !opts.restart ? this.url : this.fullUrl();
+    log("connect cell " + (idx + 1), full);
+    var ws = box.ws = new RealWS(full);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = function () {
+      Translator.handshake().forEach(function (p) { ws.send(p); });
+      if (idx === 0 && self.readyState === 0) { self.readyState = 1; self._fire("open", { type: "open" }); multibox.attach(self); }
+    };
+    ws.onerror = function () { if (idx === 0 && self.readyState !== 1) self._fire("error", { type: "error" }); };
+    ws.onclose = function (e) {
+      if (self.boxes[idx] !== box) return;
+      log("cell " + (idx + 1) + " connection closed", e.code, e.reason);
+      if (idx === 0) {
+        // cell 1's connection went: with cell 2 alive it plays on (a new cell-1 connection comes with Z / Tab)
+        var other = self.boxes[1];
+        if (other && multibox.alive(other) && self.readyState === 1) { self._closeBox(0); return; }
+        self._shut(e.code, e.reason, e.wasClean);
+      } else {
+        self._closeBox(1);
+        setTimeout(function () { if (state.socket === self && self.readyState === 1) multibox.attach(self); }, 3000);
+      }
+    };
+    box.calibrated = function (xf) {
+      var w0 = box.cal; if (!w0) return;
+      box.cal = null; t.setXf(xf);
+      w0.snapshot(t.ownIds).forEach(function (p) { handle(xfPacket(p, xf)); });
+    };
+    ws.onmessage = function (e) {
+      if (self.boxes[idx] !== box) return;
+      var out;
+      try { out = t.fromServer(e.data); } catch (err) { warn("rx error", err); return; }
+      for (var i = 0; i < out.toServer.length; i++) ws.send(out.toServer[i]);
+      for (var j = 0; j < out.toCore.length; j++) {
+        if (box.cal) { box.cal.apply(out.toCore[j]); continue; }
+        handle(out.toCore[j]);
+      }
+    };
+    function handle(b) { self._handle(box, b); }
+    this.boxes[idx] = box;
+    return box;
+  };
+
+  // a packet from a connection (core frame) -> the core
+  GameSocket.prototype._handle = function (box, b) {
+    var self = this, idx = box.idx, op = b[0], t = box.t;
+    var other = this.boxes[1 - idx];
+    if (op === 16 || op === 32 || op === 18) aliasIds(b, box.ids, other ? other.world : null);
+    box.world.apply(b);
+    var merged = !!(other && this.boxes[idx] === box && this.known);
+    if (op === 16) {
+      this._toCore(merged ? mergeForCore(b, idx, [this.boxes[0] && this.boxes[0].world, this.boxes[1] && this.boxes[1].world],
+        [this.boxes[0] && this.boxes[0].own(), this.boxes[1] && this.boxes[1].own()], this.known, this.owner,
+        { dead: this.dead, ownEver: this.ownEver }) : b);
+      if (merged) this._drop(dedupeBoxes(this.boxes, this.known));
+      var now = Date.now();
+      if (merged && now - (this._ghostAt || 0) >= 250) {
+        this._ghostAt = now;
+        var coreOwn = {};
+        for (var id in this.ownEver) if (this.coreCells[id]) coreOwn[id] = 1;
+        var ghosts = findGhosts(coreOwn, this.ghostSince || (this.ghostSince = {}), this.boxes, now);
+        if (ghosts.length) { log("multibox: ghost cells", ghosts.join(",")); this._drop(ghosts, true); }
+      }
+    } else if (op === 32) this._toCore(b);
+    else if (op === 20) {
+      this._toCore(b);
+      if (merged) other.own().forEach(function (oid) { self._toCore(new Writer().u8(32).u32(oid).out()); });
+    } else if (op === 18) this._resetCore(merged ? other : null);
+    else if (op === 64) { if (idx === 0 || !merged) this._toCore(b); }
+    else if (op === 69) { if (idx === 0 && isIdentity(t.xf)) this._toCore(b); } // minimap: only in the core's own frame
+    else if (idx === 0 || !merged) { if (op !== 102 || idx === 0) this._toCore(b); }  // leaderboard, account 1, quests…
+    if ((op === 53 || op === 54) && idx === 0) servers.onBoard(t.board);
+    if (op === 16 || op === 32 || op === 18 || op === 20) {
+      var alive = t.ownIds.length > 0;
+      if (box.wasAlive && !alive && this.active === idx) multibox.onDeath(this, idx);
+      box.wasAlive = alive;
+    }
+  };
+  function isIdentity(xf) { return !xf || (xf.a === 1 && xf.d === 1 && !xf.b && !xf.c && !xf.tx && !xf.ty && (xf.sx || 1) === 1 && (xf.sy || 1) === 1); }
+
+  GameSocket.prototype._toCore = function (b) {
+    var op = b[0];
+    if (op === 16) {
+      var up = cellUpdates(b), cc = this.coreCells, co = this.coreOwn;
+      up.gone.forEach(function (g) { delete cc[g]; delete co[g]; });
+      up.cells.forEach(function (c) { cc[c.id] = 1; });
+    } else if (op === 32 && b.length >= 5) {
+      var oid = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(1, true);
+      this.coreOwn[oid] = 1; this.ownEver[oid] = 1;
+    } else if (op === 20) { this.coreOwn = {}; this.ownEver = {}; }
+    if (!this.link.ready || this.readyState !== 1) return;
+    var enc = this.link.toCore(b);
+    this._fire("message", { type: "message", data: enc.buffer });
+  };
+  // everything off the core (instead of 18, whose key turn we'd have to guess), then the other
+  // connection's world back if there is one
+  GameSocket.prototype._resetCore = function (keep) {
+    var ids = Object.keys(this.coreCells).map(Number);
+    for (var i = 0; i < ids.length; i += 4000) this._toCore(removalPacket(ids.slice(i, i + 4000)));
+    this._toCore(new Uint8Array([20]));
+    this.coreCells = {}; this.dead = {}; this.ownEver = {}; this.coreOwn = {};
+    if (this.known) { this.known = {}; this.owner = {}; }
+    if (!keep) return;
+    var self = this;
+    keep.world.snapshot(keep.own()).forEach(function (p) { if (p[0] === 16 || p[0] === 32) self._toCore(p); });
+    for (var id in keep.world.cells) { this.known[id] = 1; this.owner[id] = keep.idx; }
+  };
+  // take cells off the core: duplicates (only ids it shows) or ghosts of ours (always, and not back)
+  GameSocket.prototype._drop = function (ids, ghosts) {
+    var known = this.known, owner = this.owner, gone = [];
+    for (var i = 0; i < ids.length; i++) {
+      if (ghosts || (known && known[ids[i]])) gone.push(ids[i]);
+      if (known) delete known[ids[i]];
+      if (owner) delete owner[ids[i]];
+      if (ghosts) this.dead[ids[i]] = 1;
+    }
+    if (gone.length) this._toCore(removalPacket(gone));
+  };
+  GameSocket.prototype._startMerge = function () {
+    var known = this.known = {}, owner = this.owner = {}, b0 = this.boxes[0];
+    if (b0) for (var id in b0.world.cells) { known[id] = 1; owner[id] = 0; }
+  };
+  GameSocket.prototype._closeBox = function (idx) {
+    var box = this.boxes[idx];
+    if (!box) return;
+    this.boxes[idx] = null;
+    box.ws.onmessage = box.ws.onclose = box.ws.onerror = null;
+    try { box.ws.close(); } catch (e) {}
+    var rest = this.boxes[1 - idx], gone = [];
+    for (var id in box.world.cells) if (!rest || !rest.world.cells[id]) gone.push(+id);
+    if (gone.length) this._toCore(removalPacket(gone));
+    this.known = null;
+    if (this.active === idx && rest) { this.active = 1 - idx; multibox.onSwitch(); }
+  };
+  // Z: only the cell being played gets a new connection and spawns again; the other plays on.
+  // Without a second cell alive, the core is cleared and the new connection's frame is the core's.
+  GameSocket.prototype.restartBox = function (idx) {
+    var self = this, old = this.boxes[idx], other = this.boxes[1 - idx];
+    if (this.readyState !== 1 || !old) return false;
+    if (other && other.cal) return false;
+    var spawn = multibox.spawnPacket(), keepOther = !!(other && multibox.alive(other)), wasActive = this.active === idx;
+    log("restart cell", idx + 1, keepOther ? "(the other plays on)" : "");
+    this._closeBox(idx);
+    if (!keepOther) {
+      if (other) this._closeBox(1 - idx);
+      this._resetCore(null);
+      this.coreBorder = null;
+      this.active = 0;
+      idx = 0;
+    } else this._startMerge();
+    var nb = this._newBox(idx, { restart: true });
+    if (keepOther) this._startMerge();
+    var t0 = Date.now();
+    (function wait() {
+      if (state.socket !== self || self.boxes[idx] !== nb || Date.now() - t0 > 15000) return;
+      if (nb.ws.readyState !== 1 || !nb.t.ready || nb.cal) { setTimeout(wait, 100); return; }
+      if (spawn) self._sendTo(nb, spawn);
+      if (wasActive || !keepOther) self.switchTo(idx);
+      if (!keepOther && multibox.active()) multibox.attach(self);
+    })();
+    return true;
+  };
+  // another server, same region and mode (server list): new connections, the core never notices
+  GameSocket.prototype.moveTo = function (ep) {
+    if (this.readyState !== 1) return false;
+    var self = this;
+    this._closeBox(1); this._closeBox(0);
+    this._resetCore(null);
+    this.coreBorder = null; this.active = 0; state.pidColors = {};
+    state.endpoint = ep;
+    this._toCore(new Uint8Array([20]));
+    this._newBox(0, { restart: true, onReady: function () { if (multibox.active()) setTimeout(function () { multibox.attach(self); }, 300); } });
+    return true;
+  };
+  GameSocket.prototype._sendTo = function (box, u8) {
+    if (!box || !box.ws || box.ws.readyState !== 1) return;
+    var out = box.t.fromCore(u8);
+    for (var i = 0; i < out.toServer.length; i++) box.ws.send(out.toServer[i]);
+  };
+  GameSocket.prototype.switchTo = function (idx) {
+    if (!this.boxes[idx] || idx === this.active) return false;
+    this.active = idx; multibox.onSwitch(); return true;
+  };
+  GameSocket.prototype.framesPending = function () { return !!(this.boxes[1] && this.boxes[1].cal); };
+  GameSocket.prototype.send = function (data) {
+    if (this.readyState !== 1) return;
+    var u8 = this.link.fromCore(data instanceof ArrayBuffer ? data : new Uint8Array(data.buffer || data, data.byteOffset || 0, data.byteLength));
+    if (!u8 || !u8.length) return; // its FE/FF: ours went out already
+    var op = u8[0];
+    if (op === 102) {
+      try { var env = pbDecode(u8.subarray(1)), req = env[2] && pbDecode(env[2][0]); if (req && req[1] && req[1][0] === 10) this.login1 = new Uint8Array(u8.subarray(1)); } catch (e) {}
+      this._sendTo(this.boxes[0], u8);
+      return;
+    }
+    if (op === 0) { this._spawn(new Uint8Array(u8)); return; }
+    if (op === 16 && u8.length >= 13) zoom.fixMouse(u8);
+    this._sendPlain(u8);
+  };
+  // Play: right after connecting on a public server, a moment more (up to 4.5 s) for cell 2's frame
+  GameSocket.prototype._spawn = function (u8) {
+    var self = this;
+    if (this._holdUntil && Date.now() < this._holdUntil && this.framesPending()) { setTimeout(function () { self._spawn(u8); }, 100); return; }
+    multibox.onSpawn(this, u8);
+    this._sendPlain(u8);
+  };
+  // a plain packet from the core to the cell being played
+  GameSocket.prototype._sendPlain = function (u8) {
+    var box = this.boxes[this.active] || this.boxes[0];
+    if (u8[0] === 16 && box && u8.length >= 13) box.lastMouse = new Uint8Array(u8.subarray(0, 13));
+    this._sendTo(box, u8);
+  };
+  GameSocket.prototype._shut = function (code, reason, clean) {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this._closeBox(1); this._closeBox(0);
+    this._fire("close", { type: "close", code: code || 1000, reason: reason || "", wasClean: !!clean });
+  };
+  GameSocket.prototype.close = function (c, r) {
+    if (this.readyState >= 2) return;
+    this.readyState = 2;
+    var self = this;
+    this._closeBox(1); this._closeBox(0);
+    setTimeout(function () { self._shut(c || 1000, r, true); }, 0);
+  };
+  GameSocket.prototype.addEventListener = function (tp, fn) { (this._ls[tp] = this._ls[tp] || []).push(fn); };
+  GameSocket.prototype.removeEventListener = function (tp, fn) { var a = this._ls[tp]; if (!a) return; var i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); };
+  GameSocket.prototype._fire = function (tp, ev) {
+    var h = this["on" + tp];
+    if (typeof h === "function") { try { h.call(this, ev); } catch (e) { console.error(e); } }
+    var a = this._ls[tp]; if (a) for (var i = 0; i < a.length; i++) { try { a[i].call(this, ev); } catch (e2) { console.error(e2); } }
+  };
+
+  // frames on public servers (Late2016agar): every 300 ms a connection still waiting for its frame
+  // is compared with those in the core's frame by the food both see
+  function foodOf(worlds, max) {
+    var out = [];
+    worlds.forEach(function (w) { if (!w) return; for (var id in w.cells) { var c = w.cells[id]; if (c.size <= 40 && !(c.flags & 1)) out.push({ x: c.x, y: c.y, size: c.size }); } });
+    if (out.length <= max) return out;
+    var step = out.length / max, pick = [];
+    for (var i = 0; i < max; i++) pick.push(out[Math.floor(i * step)]);
+    return pick;
+  }
+  // a connection that doesn't see what ours see (Z on a public server): free roam, its camera taken
+  // to our other cell for each of the 8 orientations in turn
+  function seekFrame(s, b, scale) {
+    var now = Date.now();
+    if (!b.t.border || now - (b.calSince || now) < 2500) return;
+    var Pt = null;
+    s.boxes.forEach(function (o) {
+      if (Pt || !o || o.cal) return;
+      var own = o.own();
+      if (own.length) Pt = o.world.center(own);
+      if (!Pt && o.t.cam) Pt = { x: o.t.cam[0], y: o.t.cam[1] };
+    });
+    if (!Pt) return;
+    var sk = b.seek;
+    if (!sk) { sk = b.seek = { h: -1, since: 0, near: 0, wait: 0, tried: {} }; s._sendTo(b, new Uint8Array([18])); log("frame: looking for it in free roam"); }
+    var Bk = b.t.border, cx = (Bk[0] + Bk[2]) / 2, cy = (Bk[1] + Bk[3]) / 2;
+    var C = s.coreBorder, ccx = C ? (C[0] + C[2]) / 2 : 0, ccy = C ? (C[1] + C[3]) / 2 : 0;
+    function hyp(h) {
+      var m = XF_MATS[h], sc = scale(m[0]);
+      return { a: m[0], b: m[1], c: m[2], d: m[3], sx: sc[0], sy: sc[1], tx: ccx - sc[0] * (m[0] * cx + m[1] * cy), ty: ccy - sc[1] * (m[2] * cx + m[3] * cy) };
+    }
+    var target = sk.h >= 0 ? xfInv(hyp(sk.h), Pt.x, Pt.y) : null;
+    var cam = b.t.camRaw, close = !!(target && cam && Math.abs(cam[0] - target[0]) + Math.abs(cam[1] - target[1]) < 1200);
+    if (close && !sk.near) sk.near = now;
+    if (sk.h < 0 || (sk.near && now - sk.near > 1500) || now - sk.since > sk.wait) {
+      if (sk.h >= 0) sk.tried[sk.h] = 1;
+      var best = -1, bestD = Infinity, from = cam || [cx, cy];
+      for (var h = 0; h < XF_MATS.length; h++) {
+        if (sk.tried[h]) continue;
+        var q = xfInv(hyp(h), Pt.x, Pt.y), d = Math.abs(q[0] - from[0]) + Math.abs(q[1] - from[1]);
+        if (d < bestD) { bestD = d; best = h; }
+      }
+      if (best < 0) { sk.tried = {}; best = 0; bestD = 14000; }
+      sk.h = best; sk.since = now; sk.near = 0; sk.wait = 4000 + bestD / 0.35;
+      target = xfInv(hyp(sk.h), Pt.x, Pt.y);
+    }
+    var a = new Uint8Array(13), dv = new DataView(a.buffer);
+    a[0] = 16; dv.setInt32(1, Math.round(target[0]), true); dv.setInt32(5, Math.round(target[1]), true);
+    s._sendTo(b, a);
+  }
+  setInterval(function () {
+    var s = state.socket;
+    if (!s || s.readyState !== 1 || !s.coreBorder) return;
+    var pend = s.boxes.filter(function (b) { return b && b.cal; });
+    if (!pend.length) return;
+    var worlds = s.boxes.filter(function (b) { return b && !b.cal; }).map(function (b) { return b.world; });
+    var p = pend[0], known = foodOf(worlds, 700), raw = foodOf([p.cal], 350);
+    var B0 = s.coreBorder, Bk = p.t.border;
+    if (!Bk) return;
+    var W0 = B0[2] - B0[0], H0 = B0[3] - B0[1], Wk = Bk[2] - Bk[0], Hk = Bk[3] - Bk[1];
+    var scale = function (a) { return a ? [W0 / Wk, H0 / Hk] : [W0 / Hk, H0 / Wk]; };
+    var xf = known.length >= 20 && raw.length >= 20 ? fitFrames(known, raw, 20, scale) : null;
+    if (!xf) { seekFrame(s, p, scale); return; }
+    if (p.seek) { p.seek = null; s._sendTo(p, new Uint8Array([19])); }
+    log("frame found for cell " + (p.idx + 1) + ": [" + [xf.a, xf.b, xf.c, xf.d].join(",") + "] +(" + xf.tx + "," + xf.ty + "), " + xf.n + " food (next " + xf.next + ")");
+    p.calibrated(xf);
+  }, 300);
+
+  window.WebSocket = function (url, protocols) {
+    if (isGameUrl(url)) return new GameSocket(url);
+    return protocols === undefined ? new RealWS(url) : new RealWS(url, protocols);
+  };
+  window.WebSocket.prototype = RealWS.prototype;
+  window.WebSocket.CONNECTING = 0; window.WebSocket.OPEN = 1; window.WebSocket.CLOSING = 2; window.WebSocket.CLOSED = 3;
+  // sockets the core opened before this script was ready (the loader keeps them waiting)
+  if (window.__maplusPending) { var pend0 = window.__maplusPending; window.__maplusPending = null; pend0.forEach(function (f) { f(); }); }
+  P.GameSocket = GameSocket;
+
+  // ---------------------------------------------------------------- multibox
+  // Late2016agar's: cell 2 on a second connection, Tab switches (and spawns a dead cell), the cell
+  // not played heads for the last point the mouse gave it, Play is cell 1.
+  var multibox = P.multibox = (function () {
+    var spawnPacket = null, token2 = null, user2 = null, kicked2 = false, refused2 = null;
+    var LOGIN_REFUSED = { 9: "unreachable realm", 11: "not authorized by realm", 12: "bad request" };
+    function active() { return !!settings.multibox; }
+    function sock() { var s = state.socket; return s && s.readyState === 1 ? s : null; }
+    function alive(box) { return !!(box && box.t.ownIds.length); }
+    function getToken(interactive) {
+      var p = settings.account2;
+      if (p === "facebook") {
+        if (!window.FB) return Promise.resolve(null);
+        if (interactive) {
+          var ar = FB.getAuthResponse && FB.getAuthResponse();
+          if (ar && ar.accessToken) return Promise.resolve(ar.accessToken);
+          return new Promise(function (res) { FB.login(function (r2) { res(r2 && r2.authResponse ? r2.authResponse.accessToken : null); }, { scope: "public_profile,email", auth_type: "rerequest" }); });
+        }
+        return new Promise(function (res) { FB.getLoginStatus(function (r) { res(r && r.status === "connected" ? r.authResponse.accessToken : null); }); });
+      }
+      if (p === "google") {
+        var auth2 = window.gapi && gapi.auth2 && gapi.auth2.getAuthInstance && gapi.auth2.getAuthInstance();
+        if (!auth2) return Promise.resolve(null);
+        var signed = auth2.isSignedIn.get();
+        var go = signed ? Promise.resolve(auth2.currentUser.get()) : interactive ? auth2.signIn() : Promise.resolve(null);
+        return go.then(function (u) { return u ? u.reloadAuthResponse().then(function (a) { return a.id_token; }) : null; }).catch(function () { return null; });
+      }
+      return Promise.resolve(null);
+    }
+    function sendLogin2(box) {
+      if (!token2 || kicked2 || refused2 || !box || !box.t.ready || box.ws.readyState !== 1) return;
+      box.ws.send(box.t.sendApp(Account.loginRequest(settings.account2, token2)));
+      log("cell 2 login sent (" + settings.account2 + ")");
+    }
+    function inflate(u8) {
+      var ds = new DecompressionStream("deflate");
+      return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+    }
+    function onApp2(box) {
+      return function (payload) {
+        Account.openEnvelope(payload, inflate).then(function (req) {
+          if (!req || !req[1]) return;
+          var type = req[1][0];
+          if (type === 30 && req[30]) {
+            var ping = pbDecode(req[30][0]);
+            if (box.ws.readyState === 1) box.ws.send(box.t.sendApp(Account.pong(ping[1] ? ping[1][0] : 0)));
+          } else if (type === 11) {
+            var u = Account.parseLoginResponse(req);
+            if (u) { u.boostsAt = u.timedAt = Date.now(); user2 = u; log("cell 2 logged in as", u.name); ui.refresh(); }
+          } else if (type === 20) {
+            var d = req[20] ? pbDecode(req[20][0]) : {}, why = d[1] ? d[1][0] : 0;
+            if (why === 3) { kicked2 = true; warn("cell 2: that account logged in elsewhere; cell 2 plays as a guest"); }
+            else if (LOGIN_REFUSED[why]) { refused2 = LOGIN_REFUSED[why]; warn("cell 2: login refused (" + refused2 + ")"); }
+            ui.refresh();
+          } else if (account2.update(user2, type, req)) ui.refresh();
+        }).catch(function () {});
+      };
+    }
+    function attach(s) {
+      if (!active() || !s || s.boxes[1] || s.readyState !== 1 || !s.boxes[0]) return;
+      // cell 2's frame is found from cell 1's: wait for cell 1's border
+      if (!s.coreBorder) { if (!s._attachWait) s._attachWait = setTimeout(function () { s._attachWait = null; if (state.socket === s) attach(s); }, 300); return; }
+      // on public servers both look at the top player at first, so they see the same food
+      if (!s.isParty() && !alive(s.boxes[0])) s._sendTo(s.boxes[0], new Uint8Array([1]));
+      var box = s._newBox(1, { onReady: function (t, res) {
+        if (token2 && !kicked2 && !refused2) { res.toServer.push(t.sendApp(Account.loginRequest(settings.account2, token2))); log("cell 2 login sent"); }
+      } });
+      box.t.onApp = onApp2(box);
+      s._startMerge();
+      if (!s.isParty()) s._holdUntil = Date.now() + 4500;
+      if (settings.account2 !== "guest" && !token2) getToken(false).then(function (tk) { token2 = tk; sendLogin2(box); ui.refresh(); });
+      ui.refresh();
+    }
+    function onSpawn(s, u8) {
+      spawnPacket = new Uint8Array(u8);
+      if (s.active !== 0 && s.boxes[0] && !alive(s.boxes[0]) && !alive(s.boxes[1])) s.switchTo(0);
+      // cell 1's connection was dropped while cell 2 played: a new one for Play
+      if (!s.boxes[0] && s.boxes[1]) { s._newBox(0, { restart: true }); s._startMerge(); s.switchTo(0); }
+    }
+    function onDeath(s, idx) {
+      var other = s.boxes[1 - idx];
+      if (!active() || !alive(other)) return false;
+      s.switchTo(1 - idx);
+      return true;
+    }
+    function swap() {
+      var s = sock(); if (!s || !active()) return;
+      var other = s.boxes[1 - s.active];
+      if (!other) { if (s.active === 1 && !s.boxes[0]) { s._newBox(0, { restart: true }); s._startMerge(); } return; }
+      if (other.cal) { log("multibox: cell " + (other.idx + 1) + " is still finding its frame"); return; }
+      if (!alive(other)) {
+        if (!spawnPacket || !alive(s.boxes[s.active])) return;
+        s._sendTo(other, spawnPacket);
+      }
+      s.switchTo(other.idx);
+    }
+    function set(on, account, interactive, force) {
+      var changed = account && account !== settings.account2;
+      if (account) settings.account2 = account;
+      settings.multibox = !!on; saveSettings();
+      if (changed || force) { token2 = null; kicked2 = false; refused2 = null; user2 = null; }
+      var s = sock();
+      if (settings.account2 !== "guest" && !token2) {
+        getToken(!!interactive).then(function (tk) {
+          token2 = tk;
+          if (!tk && interactive) alert("Cell 2 couldn't log in with " + settings.account2 + " (window closed or blocked). It plays as a guest.");
+          var b = state.socket && state.socket.boxes[1];
+          if (b) sendLogin2(b);
+          ui.refresh();
+        });
+      }
+      if (s) {
+        if (active() && !s.boxes[1]) attach(s);
+        else if (!active() && s.boxes[1]) s._closeBox(1);
+        else if (changed && s.boxes[1]) { s._closeBox(1); attach(s); }
+      }
+      ui.refresh();
+    }
+    // the cell nobody controls keeps heading for the last point the mouse gave it
+    setInterval(function () {
+      var s = sock(); if (!s || !active()) return;
+      for (var i = 0; i < 2; i++) {
+        var box = s.boxes[i];
+        if (!box || i === s.active || !alive(box) || !box.lastMouse) continue;
+        s._sendTo(box, box.lastMouse);
+      }
+    }, 500);
+    function onSwitch() { ui.refresh(); }
+    function send2(payload) {
+      var s = state.socket, b = s && s.boxes && s.boxes[1];
+      if (!b || !b.ws || b.ws.readyState !== 1 || !b.t.ready) return false;
+      b.ws.send(b.t.sendApp(payload));
+      return true;
+    }
+    function status() {
+      return settings.account2 === "guest" ? "guest" : refused2 ? "refused by agar.io: " + refused2 : kicked2 ? "logged in elsewhere" :
+        user2 ? user2.name : token2 ? "logging in…" : "not logged in";
+    }
+    return { active: active, alive: alive, attach: attach, onSpawn: onSpawn, onDeath: onDeath, swap: swap, set: set, onSwitch: onSwitch,
+      spawnPacket: function () { return spawnPacket ? new Uint8Array(spawnPacket) : null; },
+      user2: function () { return kicked2 ? null : user2; }, send2: send2, status: status,
+      testUser2: function (u) { user2 = u; ui.refresh(); } };
+  })();
+
+  // cell 2's account data, kept up to date from its server's messages
+  var account2 = P.account2 = {
+    update: function (u, type, req) {
+      var b = req[type] && req[type][0];
+      if (!u || !b) return false;
+      if (type === 75) Account.walletUpdates(b).forEach(function (w) { u.wallet[w.productId] = w.amount; });
+      else if (type === 81) (pbDecode(b)[1] || []).forEach(function (x) { var s = pbDecode(x); if (s[2] && s[2][0] === 1) u.skin = pbStr(s[3] && s[3][0]); });
+      else if (type === 111) { var te = pbDecode(b); if (te[1]) { var ev = Account.timedEvent(te[1][0]); u.timed[ev.eventId] = ev.seconds; u.timedAt = Date.now(); } }
+      else if (type === 113) {
+        var br = pbDecode(b);
+        if (br[1]) { var bi = Account.boostItem(br[1][0]); syncBoosts(u); u.boosts = u.boosts.filter(function (x) { return x.productId !== bi.productId; }); if (bi.seconds > 0) u.boosts.push(bi); }
+      } else if (type === 62) { var go = pbDecode(b); if (go[5]) u.stats = Account.userStats(go[5][0]); }
+      else return false;
+      return true;
+    }
+  };
+  function syncBoosts(u) {
+    if (!u) return;
+    var now = Date.now(), dt = (now - (u.boostsAt || now)) / 1000;
+    u.boosts = u.boosts.map(function (b) { return { productId: b.productId, seconds: b.seconds - dt }; }).filter(function (b) { return b.seconds > 0; });
+    u.boostsAt = now;
+  }
+
+  // ---------------------------------------------------------------- server list
+  var servers = P.servers = (function () {
+    var list = [], key = "", scanning = false, probeQ = [], probing = false, note = "";
+    function curKey() { return (state.region || "") + (state.mode || ""); }
+    function scan() {
+      if (scanning || !state.region || !state.mode) return;
+      key = curKey();
+      if (state.mode === ":party") { list = []; note = "A party plays on its own server: friends join it with the party code."; ui.refresh(); return; }
+      note = ""; scanning = true;
+      var region = state.region, mode = state.mode, found = {}, asks = 0;
+      ui.refresh();
+      function batch() {
+        var ps = [];
+        for (var i = 0; i < 6; i++) ps.push(masterPost("v4/findServer", P.bouncerBody(region, mode)).then(function (j) { var ep = endpointOf(j); found[ep] = 1; }).catch(function () {}));
+        asks += 6;
+        return Promise.all(ps).then(function () { return asks < 24 ? batch() : null; });
+      }
+      batch().then(function () {
+        scanning = false;
+        if (curKey() !== region + mode) { scan(); return; }
+        var old = {};
+        list.forEach(function (e) { old[e.ep] = e; });
+        list = Object.keys(found).sort().map(function (ep) { return old[ep] || { ep: ep, top: null }; });
+        ui.refresh();
+        probeQ = list.slice(); probeNext();
+      });
+    }
+    // a server's top 3: connect, read the first leaderboard, close (one at a time)
+    function probeNext() {
+      if (probing) return;
+      var e = probeQ.shift(); if (!e) return;
+      if (e.ep === state.endpoint && state.socket && state.socket.readyState === 1) { probeNext(); return; }
+      probing = true;
+      var t = new Translator(e.ep), ws, done = false;
+      t.modern = true;
+      function finish() {
+        if (done) return; done = true; probing = false; e.tried = true;
+        try { ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); } catch (er) {}
+        ui.refresh(); setTimeout(probeNext, 200);
+      }
+      try { ws = new RealWS("wss://" + e.ep); } catch (er) { finish(); return; }
+      ws.binaryType = "arraybuffer";
+      ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
+      ws.onmessage = function (m) {
+        var out; try { out = t.fromServer(m.data); } catch (er) { return; }
+        out.toServer.forEach(function (p) { if (ws.readyState === 1) ws.send(p); });
+        if (t.board) { e.top = t.board.map(function (x) { return x.name || "An unnamed cell"; }); e.at = Date.now(); finish(); }
+      };
+      ws.onclose = ws.onerror = finish;
+      setTimeout(finish, 3500);
+    }
+    function onBoard(board) {
+      if (!board) return;
+      var e = list.filter(function (x) { return x.ep === state.endpoint; })[0];
+      if (!e) return;
+      var now = Date.now();
+      if (e.at && now - e.at < 2000) return;
+      e.top = board.map(function (x) { return x.name || (x.me ? "(you)" : "An unnamed cell"); }); e.at = now; ui.refresh();
+    }
+    function pick(ep) {
+      state.pick = { region: state.region, mode: state.mode, ep: ep };
+      ui.refresh();
+      var s = state.socket;
+      if (ep === state.endpoint && s && s.readyState === 1) return;
+      log("server list: playing on", ep);
+      if (s && s.readyState === 1) s.moveTo(ep);
+      else if (window.core && window.core.connect) window.core.connect("wss://" + ep);
+    }
+    setInterval(function () { if (state.region && state.mode && curKey() !== key) scan(); }, 1000);
+    return { scan: scan, pick: pick, onBoard: onBoard, list: function () { return list; }, scanning: function () { return scanning; }, note: function () { return note; } };
+  })();
+
+  // ---------------------------------------------------------------- canvas: frame rate, zoom, ring
+  var fps = P.fps = { frames: 0, value: 0, rings: 0 };
+  var zoom = P.zoom = { extra: 1, cam: null, s: 1, fixMouse: function () {} };
+  var ring = P.ring = { targets: null, matched: 0 };
+  (function () {
+    var rAF = window.requestAnimationFrame.bind(window), coreLoop = null, pending = null, next = 0;
+    function isCoreLoop(cb) {
+      if (cb === coreLoop) return true;
+      if (coreLoop) return false;
+      if (String(new Error().stack || "").indexOf("agario.core") < 0) return false;
+      coreLoop = cb; return true;
+    }
+    function frame(cb, t) {
+      fps.frames++;
+      ring.targets = settings.ring ? ringTargets() : null;
+      ring.matched = 0; worldSet = 0;
+      try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; }
+    }
+    var chan = new MessageChannel();
+    chan.port1.onmessage = function () {
+      var cb = pending; if (!cb) return;
+      var now = performance.now(), cap = +settings.fps || 0;
+      if (cap < UNCAPPED && now < next) { chan.port2.postMessage(0); return; }
+      pending = null;
+      if (cap < UNCAPPED) next = Math.max(next + 1000 / cap, now - 1000 / cap);
+      frame(cb, now);
+    };
+    window.requestAnimationFrame = function (cb) {
+      if (typeof cb !== "function" || !isCoreLoop(cb)) return rAF(cb);
+      if (!+settings.fps || document.hidden) return rAF(function (t) { frame(cb, t); });
+      pending = cb; chan.port2.postMessage(0);
+      return 0;
+    };
+
+    // The core's world transform: save, translate(w/2, h/2), scale(s, s), translate(-camX, -camY).
+    // Unlimited zoom multiplies that scale by zoom.extra (the wheel changes it instead of the
+    // core's zoom), and the mouse the core sends is put back where it really points.
+    var worldSet = 0;
+    function ringTargets() {
+      var s = state.socket;
+      if (!s || s.readyState !== 1 || !s.boxes[1] || !s.boxes[0]) return null;
+      var box = s.boxes[s.active]; if (!box || box.cal) return null;
+      var out = [];
+      box.own().forEach(function (id) { var c = box.world.cells[id]; if (c) out.push({ x: c.x, y: c.y, r: c.size }); });
+      return out.length ? out : null;
+    }
+    var getContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type) {
+      var ctx = getContext.apply(this, arguments);
+      if (type === "2d" && ctx && !ctx.__maplus && String(new Error().stack || "").indexOf("agario.core") >= 0) hook(ctx);
+      return ctx;
+    };
+    function hook(ctx) {
+      ctx.__maplus = true;
+      var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
+      var sc = ctx.scale, tr = ctx.translate;
+      var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, pendingRing = null, ringDepth = -1;
+      ctx.translate = function (x, y) {
+        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; worldSet = 1; }
+        lastTr = [x, y];
+        return tr.call(ctx, x, y);
+      };
+      ctx.scale = function (a, b) {
+        var cw = ctx.canvas.width, ch = ctx.canvas.height;
+        if (lastTr && Math.abs(lastTr[0] - cw / 2) < 2 && Math.abs(lastTr[1] - ch / 2) < 2 && a === b) {
+          lastTr = null; afterScale = true; zoom.s = a;
+          var e = settings.zoom ? zoom.extra : 1;
+          return sc.call(ctx, a * e, b * e);
+        }
+        lastTr = null;
+        return sc.call(ctx, a, b);
+      };
+      ctx.save = function () { depth++; return sv.call(ctx); };
+      ctx.restore = function () {
+        var r = rs.call(ctx);
+        depth--;
+        if (pendingRing && depth <= ringDepth) {
+          var p = pendingRing; pendingRing = null; ringDepth = -1;
+          sv.call(ctx); bp.call(ctx);
+          ar.call(ctx, p.x, p.y, p.r, 0, 2 * Math.PI);
+          ctx.strokeStyle = "#ff4fb4"; ctx.lineWidth = Math.max(p.r * 0.07, 4 / (Math.abs(ctx.getTransform().a) || 1));
+          st.call(ctx); rs.call(ctx);
+        }
+        return r;
+      };
+      ctx.beginPath = function () { npts = 0; minX = minY = Infinity; maxX = maxY = -Infinity; return bp.call(ctx); };
+      function pt(x, y) { npts++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+      ctx.moveTo = function (x, y) { if (ring.targets) pt(x, y); return mt.call(ctx, x, y); };
+      ctx.lineTo = function (x, y) { if (ring.targets) pt(x, y); return lt.call(ctx, x, y); };
+      ctx.arc = function (x, y, r) { if (ring.targets) { pt(x - r, y - r); pt(x + r, y + r); } return ar.apply(ctx, arguments); };
+      ctx.fill = function () {
+        var res = fl.apply(ctx, arguments);
+        var T = ring.targets;
+        if (T && npts >= 2 && !pendingRing) {
+          var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, r = (maxX - minX) / 2;
+          for (var i = 0; i < T.length; i++) {
+            var c = T[i], tol = c.r * 0.3 + 25;
+            if (Math.abs(cx - c.x) > tol || Math.abs(cy - c.y) > tol || r < c.r * 0.75 || r > c.r * 1.35 + 10) continue;
+            ring.matched++; pendingRing = { x: cx, y: cy, r: r }; ringDepth = depth - 1;
+            break;
+          }
+        }
+        return res;
+      };
+    }
+    // loaded after the core already drew (tests, a slow update check): its canvas hooked now
+    P.hookCanvas = function () {
+      var c = document.getElementById("canvas"), ctx = c && getContext.call(c, "2d");
+      if (ctx && !ctx.__maplus) hook(ctx);
+      return !!ctx;
+    };
+    zoom.fixMouse = function (u8) {
+      var e = settings.zoom ? zoom.extra : 1;
+      if (e === 1 || !zoom.cam) return;
+      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), cx = zoom.cam[0], cy = zoom.cam[1];
+      dv.setInt32(1, Math.round(cx + (dv.getInt32(1, true) - cx) / e), true);
+      dv.setInt32(5, Math.round(cy + (dv.getInt32(5, true) - cy) / e), true);
+    };
+    // the wheel over the game: our zoom (0.9 a notch), from 25x out to 4x in
+    window.addEventListener("wheel", function (ev) {
+      if (!settings.zoom || !ev.target || ev.target.id !== "canvas") return;
+      ev.stopImmediatePropagation(); ev.preventDefault();
+      var d = ev.deltaY > 0 ? 0.9 : ev.deltaY < 0 ? 1 / 0.9 : 1;
+      zoom.extra = Math.max(0.04, Math.min(4, zoom.extra * d));
+    }, { capture: true, passive: false });
+  })();
+
+  // ---------------------------------------------------------------- keys
+  var SPLIT_GAP = 40, FEED_GAP = 25;
+  function playing() {
+    var t = document.activeElement;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return false;
+    var s = state.socket;
+    return !!(s && s.readyState === 1 && s.boxes.some(function (b) { return b && b.t.ownIds.length; }));
+  }
+  function respawn() {
+    var s = state.socket;
+    if (!s || s.readyState !== 1) return false;
+    var box = s.boxes[s.active] || s.boxes[0];
+    if (!box) return false;
+    return s.restartBox(box.idx);
+  }
+  P.respawn = respawn;
+  (function () {
+    var feedTimer = null, held = {};
+    function stopFeed() { if (feedTimer) { clearInterval(feedTimer); feedTimer = null; } }
+    function target() { var s = state.socket; return s && s.boxes[s.active] ? { s: s, b: s.boxes[s.active] } : null; }
+    function eject(tg) { if (tg) tg.s._sendTo(tg.b, new Uint8Array([21])); else try { window.core.eject(); } catch (e) {} }
+    function splits(n) {
+      var tg = target();
+      for (var i = 0; i < n; i++) (function (i) {
+        setTimeout(function () { if (tg) tg.s._sendTo(tg.b, new Uint8Array([17])); else try { window.core.split(); } catch (e) {} }, i * SPLIT_GAP);
+      })(i);
+    }
+    window.addEventListener("keydown", function (e) {
+      var K = settings.keys, c = e.code;
+      if (c !== K.macro && c !== K.double && c !== K.quad && c !== K.swap && c !== K.respawn) return;
+      if (ui.grabbing()) return;
+      if (c === K.swap) { if (!multibox.active() || !state.socket || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || "")) return; }
+      else if (!playing()) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (held[c]) return;
+      held[c] = true;
+      if (c === K.swap) { stopFeed(); multibox.swap(); return; }
+      if (c === K.respawn) { stopFeed(); respawn(); return; }
+      if (c === K.macro) {
+        var tg = target();
+        eject(tg); stopFeed();
+        feedTimer = setInterval(function () { eject(target()); }, FEED_GAP);
+      } else splits(c === K.double ? 2 : 4);
+    }, true);
+    window.addEventListener("keyup", function (e) { held[e.code] = false; if (e.code === settings.keys.macro) stopFeed(); }, true);
+    window.addEventListener("blur", function () { held = {}; stopFeed(); });
+  })();
+
+  // ---------------------------------------------------------------- UI
+  var ui = P.ui = (function () {
+    var root = null, tab = "servers", grab = null, hud = null;
+    function esc(x) { return String(x == null ? "" : x).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+    function fmt(sec) {
+      sec = Math.max(0, Math.floor(sec));
+      var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+      return (h ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (s < 10 ? "0" : "") + s;
+    }
+    function shortName(ep) { var m = /\/([0-9-]+)$/.exec(ep); return m ? m[1].replace(/-/g, ".") : ep; }
+    function keyLabel(code) { return code ? code.replace(/^Key|^Digit/, "") : "none"; }
+    var KEY_NAMES = { macro: "Macro W", double: "Double split", quad: "Quad split", swap: "Switch cell", respawn: "Respawn" };
+    function nameOf(id) {
+      if (/^skin_custom/.test(id)) return "Custom skin";
+      var n = skins.names["product_name_" + id] || skins.names[id + "_tag"];
+      return n || id.replace(/^skin_/, "").replace(/_/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+    }
+    function skinImg(id) {
+      var e = skins.book.byProduct[id];
+      if (e && e.url) return e.url;
+      if (/^skin_custom/.test(id)) return CUSTOM_SKINS + id + ".png";
+      return null;
+    }
+    function xpNeeded(level) { var t = skins.xpTable; if (!t) return 0; for (var i = 0; i < t.length; i++) if (t[i].level === level) return t[i].xpToNextLevel; return 0; }
+
+    function serversHtml() {
+      var mode = { ":ffa": "FFA", ":teams": "Teams", ":experimental": "Experimental", ":party": "Party", ":battleroyale": "Battle Royale" }[state.mode] || state.mode || "";
+      var h = '<div class="mp-head"><span>' + esc((state.region || "…") + " · " + mode) + '</span><button type="button" data-act="scan">' + (servers.scanning() ? "…" : "Refresh") + "</button></div>";
+      var list = servers.list();
+      if (servers.note()) h += '<div class="mp-msg">' + esc(servers.note()) + "</div>";
+      else if (servers.scanning() && !list.length) h += '<div class="mp-msg">Looking for servers…</div>';
+      else if (!list.length) h += '<div class="mp-msg">' + (state.region ? "No servers found." : "Waiting for the game…") + "</div>";
+      list.forEach(function (e, i) {
+        var cur = e.ep === state.endpoint;
+        var top = e.top ? (e.top.length ? e.top.slice(0, 3).map(esc).join(", ") : "empty") : e.tried ? "no answer" : "…";
+        h += '<div class="mp-sv' + (cur ? " mp-cur" : "") + '" data-ep="' + esc(e.ep) + '" title="' + esc(e.ep) + '"><b>' + (i + 1) + "</b> " +
+          esc(shortName(e.ep)) + (cur ? " <i>playing</i>" : "") + '<div class="mp-top">' + top + "</div></div>";
+      });
+      return h;
+    }
+    function settingsHtml() {
+      var h = '<div class="mp-row"><label><input type="checkbox" data-set="multibox"' + (settings.multibox ? " checked" : "") + "> Multibox</label>" +
+        '<select data-set="account2">' + ["guest", "facebook", "google"].map(function (a) { return '<option value="' + a + '"' + (settings.account2 === a ? " selected" : "") + ">Cell 2: " + a + "</option>"; }).join("") + "</select>" +
+        (settings.account2 !== "guest" ? '<button type="button" data-act="login2">Login</button>' : "") + "</div>";
+      h += '<div class="mp-row mp-small">Cell 2: ' + esc(multibox.status()) + "</div>";
+      h += '<div class="mp-keys">';
+      Object.keys(KEY_NAMES).forEach(function (k) {
+        h += '<button type="button" data-key="' + k + '">' + KEY_NAMES[k] + ": <b>" + (grab === k ? "press a key…" : esc(keyLabel(settings.keys[k]))) + "</b></button>";
+      });
+      h += "</div>";
+      h += '<div class="mp-row"><label><input type="checkbox" data-set="zoom"' + (settings.zoom ? " checked" : "") + "> Unlimited zoom</label>" +
+        '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label></div>";
+      h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
+        return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
+      }).join("") + "</select></div>";
+      return h;
+    }
+    function cell2Html() {
+      var u = multibox.user2();
+      if (!u) return '<div class="mp-msg">' + (settings.account2 === "guest" ? "Cell 2 plays as a guest. Pick Facebook or Google for cell 2 in Settings (a different account from cell 1's)." : "Cell 2: " + esc(multibox.status())) + "</div>";
+      syncBoosts(u);
+      var need = xpNeeded(u.level) || Math.max(u.xp, 1);
+      var fc = (u.timed.hourlyBonus || 0) - (Date.now() - (u.timedAt || Date.now())) / 1000;
+      var h = '<div class="mp-prof"><img src="' + esc(u.avatar || "") + '" onerror="this.style.visibility=\'hidden\'"><div><b>' + esc(u.name || "Cell 2") + "</b><br>Level " + u.level +
+        " · " + u.xp + "/" + need + " XP<br>" + (u.wallet.coin || 0) + " coins</div></div>";
+      h += '<div class="mp-row"><button type="button" data-act="free"' + (fc > 0 ? " disabled" : "") + ">" + (fc > 0 ? "Free coins in " + fmt(fc) : "Free Coins") + "</button></div>";
+      var owned = Object.keys(u.wallet).filter(function (id) { return u.wallet[id] > 0 && (skins.book.byProduct[id] || /^skin_custom/.test(id)); });
+      h += '<div class="mp-small">Skin (click to equip):</div><div class="mp-grid">';
+      ["skin_empty"].concat(owned).forEach(function (id) {
+        var img = id === "skin_empty" ? null : skinImg(id), on = u.skin === id || (!u.skin && id === "skin_empty");
+        h += '<button type="button" class="mp-skin' + (on ? " mp-on" : "") + '" data-skin="' + esc(id) + '" title="' + esc(id === "skin_empty" ? "No skin" : nameOf(id)) + '" style="' +
+          (img ? "background-image:url(&quot;" + esc(img) + "&quot;)" : "") + '"></button>';
+      });
+      h += "</div>";
+      var BOOSTS = ["xp_boost_2x_1h", "xp_boost_2x_24h", "xp_boost_3x_1h", "xp_boost_3x_24h", "mass_boost_2x_1h", "mass_boost_2x_24h", "mass_boost_3x_1h", "mass_boost_3x_24h"];
+      var bl = BOOSTS.filter(function (id) { return (u.wallet[id] || 0) > 0 || u.boosts.some(function (b) { return b.productId === id; }); });
+      h += '<div class="mp-small">Boosts:</div><div class="mp-row mp-wrap">' + (bl.length ? bl.map(function (id) {
+        var act = u.boosts.filter(function (b) { return b.productId === id; })[0];
+        return '<button type="button" data-boost="' + id + '"' + (act ? " disabled" : "") + ">" + esc(id.replace(/_/g, " ")) + (act ? " · " + fmt(act.seconds) : " ×" + u.wallet[id]) + "</button>";
+      }).join("") : '<span class="mp-small">none</span>') + "</div>";
+      return h;
+    }
+    var last = "";
+    function refresh() {
+      if (hud) {
+        var s = state.socket, a = (s && s.active) || 0;
+        hud.cell.style.display = multibox.active() ? "" : "none";
+        hud.cell.textContent = "Cell " + (a + 1) + "/2" + (a === 1 && multibox.user2() ? " · " + multibox.user2().name : "");
+      }
+      if (!root) return;
+      var body = tab === "servers" ? serversHtml() : tab === "settings" ? settingsHtml() : cell2Html();
+      var h = '<div class="mp-tabs">' + [["servers", "Servers"], ["settings", "Settings"], ["cell2", "Cell 2"]].map(function (t) {
+        return '<button type="button" data-tab="' + t[0] + '"' + (tab === t[0] ? ' class="mp-sel"' : "") + ">" + t[1] + "</button>";
+      }).join("") + '</div><div class="mp-body">' + body + "</div>";
+      if (h === last) return;
+      last = h;
+      var sc = root.querySelector(".mp-body"), top = sc ? sc.scrollTop : 0;
+      root.innerHTML = h;
+      var nb = root.querySelector(".mp-body"); if (nb) nb.scrollTop = top;
+    }
+    function onClick(ev) {
+      var el = ev.target.closest ? ev.target.closest("button,[data-ep]") : null;
+      if (!el || !root.contains(el)) return;
+      if (el.hasAttribute("data-tab")) { tab = el.getAttribute("data-tab"); if (tab === "cell2") loadSkins().then(refresh); refresh(); return; }
+      if (el.hasAttribute("data-ep")) { servers.pick(el.getAttribute("data-ep")); return; }
+      var act = el.getAttribute("data-act");
+      if (act === "scan") { servers.scan(); return; }
+      if (act === "login2") { if (sameAsCell1(settings.account2)) return; multibox.set(settings.multibox, settings.account2, true, true); return; }
+      if (act === "free") { if (!multibox.send2(Account.claimTimed("hourlyBonus"))) alert("Cell 2 isn't connected yet."); return; }
+      if (el.hasAttribute("data-key")) { grab = el.getAttribute("data-key"); refresh(); return; }
+      if (el.hasAttribute("data-skin")) {
+        var id = el.getAttribute("data-skin"), u = multibox.user2();
+        if (!u || !multibox.send2(Account.equipSkin(id))) { alert("Cell 2 isn't connected yet."); return; }
+        u.skin = id; refresh(); return;
+      }
+      if (el.hasAttribute("data-boost")) { if (!multibox.send2(Account.activateBoost(el.getAttribute("data-boost")))) alert("Cell 2 isn't connected yet."); return; }
+    }
+    function sameAsCell1(p) {
+      var mc = window.MC, same = false;
+      try { same = (p === "facebook" && mc.isLoggedWithFacebook()) || (p === "google" && mc.isLoggedWithGoogle()); } catch (e) {}
+      if (same) alert("Cell 1 is already logged in with " + p + ". The server keeps one connection per account: pick the other one, or guest.");
+      return same;
+    }
+    function onChange(ev) {
+      var el = ev.target, k = el.getAttribute("data-set");
+      if (!k) return;
+      if (k === "multibox") { multibox.set(el.checked, null, false); return; }
+      if (k === "account2") {
+        if (sameAsCell1(el.value)) { el.value = settings.account2; return; }
+        multibox.set(settings.multibox, el.value, true); return;
+      }
+      if (k === "fps") settings.fps = +el.value || 0;
+      else settings[k] = !!el.checked;
+      if (k === "zoom" && !settings.zoom) zoom.extra = 1;
+      saveSettings(); refresh();
+    }
+    window.addEventListener("keydown", function (e) {
+      if (!grab) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.code !== "Escape") {
+        for (var o in settings.keys) if (o !== grab && settings.keys[o] === e.code) settings.keys[o] = "";
+        settings.keys[grab] = e.code; saveSettings();
+      }
+      grab = null; refresh();
+    }, true);
+    function mount() {
+      var slot = document.getElementById("agar-io_300x250");
+      if (!slot || document.getElementById("maplus")) return !!slot;
+      var css = document.createElement("style");
+      css.textContent =
+        "#agar-io_300x250>:not(#maplus){display:none!important}" +
+        "#maplus{position:relative;z-index:5;width:100%;height:100%;box-sizing:border-box;padding:8px 10px;font:13px Ubuntu,Arial,sans-serif;color:#333;text-align:left;display:flex;flex-direction:column}" +
+        "#maplus button{font:12px Ubuntu,Arial,sans-serif;border:1px solid #ccc;background:#f7f7f7;border-radius:4px;padding:2px 6px;cursor:pointer;color:#333}" +
+        "#maplus button:hover{border-color:#54c800}#maplus button[disabled]{opacity:.5;cursor:default}" +
+        "#maplus .mp-tabs{display:flex;gap:4px;margin-bottom:6px}#maplus .mp-tabs button{flex:1;font-weight:bold}" +
+        "#maplus .mp-tabs .mp-sel{background:#54c800;border-color:#54c800;color:#fff}" +
+        "#maplus .mp-body{flex:1;overflow-y:auto;min-height:0}" +
+        "#maplus .mp-head{display:flex;align-items:center;gap:6px;margin-bottom:5px}#maplus .mp-head span{flex:1;color:#777;font-size:12px}" +
+        "#maplus .mp-msg{color:#777;padding:6px 0}#maplus .mp-small{color:#777;font-size:11px;margin:4px 0 2px}" +
+        "#maplus .mp-sv{border:1px solid #ddd;border-radius:4px;padding:3px 7px;margin-bottom:4px;cursor:pointer;line-height:1.3}" +
+        "#maplus .mp-sv:hover{border-color:#5bc0de;background:#f5fbfd}#maplus .mp-cur{border-color:#54c800;background:#f3faf3}" +
+        "#maplus .mp-sv i{color:#54c800;font-style:normal;font-size:11px}#maplus .mp-top{color:#888;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" +
+        "#maplus .mp-row{display:flex;align-items:center;gap:6px;margin:4px 0;flex-wrap:wrap}#maplus label{margin:0;font-weight:normal;cursor:pointer}" +
+        "#maplus select{font-size:12px;height:22px}" +
+        "#maplus .mp-keys{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}#maplus .mp-keys button{font-size:11px}" +
+        "#maplus .mp-prof{display:flex;gap:8px;align-items:center}#maplus .mp-prof img{width:48px;height:48px;border-radius:5px;object-fit:cover}" +
+        "#maplus .mp-grid{display:flex;flex-wrap:wrap;gap:4px}#maplus .mp-skin{width:40px;height:40px;border-radius:50%!important;padding:0!important;background:#eee center/cover}" +
+        "#maplus .mp-on{border:3px solid #54c800!important}" +
+        "#maplus-hud{position:fixed;left:6px;top:4px;z-index:2147483000;pointer-events:none;font:bold 12px Ubuntu,Arial,sans-serif;color:#fff;text-shadow:0 0 2px #000,0 0 2px #000;opacity:.85}";
+      document.head.appendChild(css);
+      root = document.createElement("div");
+      root.id = "maplus";
+      root.addEventListener("click", onClick);
+      root.addEventListener("change", onChange);
+      // the menu's own keys (space, w…) shouldn't fire while typing / clicking here
+      root.addEventListener("keydown", function (e) { e.stopPropagation(); });
+      slot.appendChild(root);
+      refresh();
+      return true;
+    }
+    function mountHud() {
+      if (hud || !document.body) return;
+      var el = document.createElement("div");
+      el.id = "maplus-hud";
+      el.innerHTML = '<div class="mp-fps"></div><div class="mp-cell"></div>';
+      document.body.appendChild(el);
+      hud = { el: el, fps: el.querySelector(".mp-fps"), cell: el.querySelector(".mp-cell") };
+      var lastT = performance.now(), lastF = 0;
+      setInterval(function () {
+        var now = performance.now();
+        fps.value = Math.round((fps.frames - lastF) * 1000 / (now - lastT));
+        lastT = now; lastF = fps.frames;
+        hud.fps.textContent = fps.value + " FPS · Modern Agar Plus v" + CFG.version;
+      }, 500);
+      refresh();
+    }
+    var mountTimer = setInterval(function () { mountHud(); if (mount() && hud) clearInterval(mountTimer); }, 300);
+    setInterval(function () { if (root && root.offsetParent !== null) refresh(); }, 1000);
+    return { refresh: refresh, grabbing: function () { return !!grab; }, tab: function (t) { if (t) { tab = t; refresh(); } return tab; } };
+  })();
+
+  // the core: integrity checks would expect the official server's frames, ours are the same; the
+  // frame cap is ours (rAF loop above)
+  var coreTimer = setInterval(function () {
+    var core = window.core;
+    if (!core || typeof core.connect !== "function") return;
+    clearInterval(coreTimer);
+    try { if (core.setFpsCap) core.setFpsCap(0); } catch (e) {}
+  }, 200);
+
+  log("ready", CFG.version);
+})();
