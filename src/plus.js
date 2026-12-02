@@ -67,7 +67,9 @@
       var rg = pbStr(ri[1] && ri[1][0]), md = pbStr(ri[2] && ri[2][0]);
       if (rg.indexOf(":") >= 0) { var sp = P.splitRegionMode(rg); rg = sp.region; md = md || sp.mode; }
       if (rg) state.region = rg;
-      if (md) state.mode = md;
+      // the site asks for a party token on its own at start: that isn't the mode being played
+      if (md && !/createToken$/.test(entry.url)) state.mode = md;
+      if (md && /findServer/.test(entry.url)) state.findMode = md;
     } catch (e) {}
   }
   boot.bouncer.forEach(onBouncer); // asked before this script was there
@@ -140,6 +142,7 @@
     state.socket = this; state.coreUrl = url; state.endpoint = bareEndpoint(url); state.party = partyOf(url);
     state.pidColors = {};
     if (state.party) state.mode = ":party";
+    else if (state.mode === ":party" || !state.mode) state.mode = state.findMode || ":ffa";
     this._newBox(0);
   }
   GameSocket.CONNECTING = 0; GameSocket.OPEN = 1; GameSocket.CLOSING = 2; GameSocket.CLOSED = 3;
@@ -696,7 +699,7 @@
       ws.onmessage = function (m) {
         var out; try { out = t.fromServer(m.data); } catch (er) { return; }
         out.toServer.forEach(function (p) { if (ws.readyState === 1) ws.send(p); });
-        if (t.board) { e.top = t.board.map(function (x) { return x.name || "An unnamed cell"; }); e.at = Date.now(); finish(); }
+        if (t.board) { e.top = t.board.slice(0, 10).map(function (x) { return x.name || "An unnamed cell"; }); e.at = Date.now(); finish(); }
       };
       ws.onclose = ws.onerror = finish;
       setTimeout(finish, 3500);
@@ -707,7 +710,7 @@
       if (!e) return;
       var now = Date.now();
       if (e.at && now - e.at < 2000) return;
-      e.top = board.map(function (x) { return x.name || (x.me ? "(you)" : "An unnamed cell"); }); e.at = now; ui.refresh();
+      e.top = board.slice(0, 10).map(function (x) { return x.name || (x.me ? "(you)" : "An unnamed cell"); }); e.at = now; ui.refresh();
     }
     function pick(ep) {
       state.pick = { region: state.region, mode: state.mode, ep: ep };

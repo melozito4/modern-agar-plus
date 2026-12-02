@@ -5,7 +5,7 @@
   "description": "Userscript for today's agar.io: multibox, server list, keybinds, FPS, unlimited zoom",
   "scripts": {
     "build": "node tools/build.js",
-    "test": "node --test test/proto.test.js && node --test test/merge.test.js"
+    "test": "node --test test/proto.test.js && node --test test/merge.test.js && node --test test/build.test.js"
   },
   "license": "MIT"
 }
