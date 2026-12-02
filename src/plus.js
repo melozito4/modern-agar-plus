@@ -1119,13 +1119,22 @@
     // translate(-its phase), fillRect with a 50-unit pattern over the screen plus one square), so
     // it kept the core's own scale. With our zoom: the same, scaled by it around the screen's
     // centre (where the camera is), over the whole screen. Squares under 8 px fade, under 2.5 px
-    // there's no grid (a grey wash).
+    // there's no grid (a grey wash). The pattern is the background too: under the faded lines
+    // goes the inside of one square, blown up over the screen (the canvas left see-through showed
+    // the site's menu background, pale circles).
     function gridFill(ctx, fr, w) {
       var e = zoom.applied, m = ctx.getTransform(), W = ctx.canvas.width, H = ctx.canvas.height;
-      var G = w - W / m.a, px = G > 1 && G < 1000 ? G * m.a * e : 50;
-      if (px < 2.5) return;
+      var G = w - W / m.a;
+      if (!(G > 1 && G < 1000)) G = 50;
+      var px = G * m.a * e;
       ctx.save();
-      if (px < 8) ctx.globalAlpha *= (px - 2.5) / 5.5;
+      if (px < 8) {
+        var k = 2 * (W + H) / G;
+        ctx.setTransform(k, 0, 0, k, W / 2 - k * G / 2, H / 2 - k * G / 2);
+        fr.call(ctx, G / 2 - W / (2 * k), G / 2 - H / (2 * k), W / k, H / k);
+        if (px < 2.5) { ctx.restore(); return; }
+        ctx.globalAlpha *= (px - 2.5) / 5.5;
+      }
       ctx.setTransform(e, 0, 0, e, W / 2 * (1 - e), H / 2 * (1 - e));
       ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
       var M = ctx.getTransform();
