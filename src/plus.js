@@ -789,21 +789,26 @@
     // natural x e; at the end of the frame the natural value goes back, so it never compounds. The
     // core then draws and picks cells for that scale, and maps the mouse with it (measured: the
     // mouse it sends is the point under the cursor as shown).
-    var mainCtx = null, zoomFrame = false, zoomAddr = null, zoomNat = 0, zoomSet = false;
+    var mainCtx = null, zoomFrame = false, zoomAddr = null, zoomNat = null, zoomSet = false;
     function zoomNow() { return settings.zoom ? zoom.extra : 1; }
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
+    // [scale a, camera x, camera y, scale b, camera x, camera y]: b is the scale it draws with (a is
+    // its other copy, equal at rest); the camera twice is the signature
     function findZoomAddr(F, sv) {
-      var out = [];
-      for (var i = 0; i < F.length && out.length < 2; i++) if (F[i] === sv) out.push(i);
-      // the two copies sit 24 bytes apart (scale, camera x, camera y, scale)
-      return out.length === 2 && out[1] - out[0] === 3 ? out : null;
+      for (var i = 3; i < F.length - 2; i++) {
+        if (F[i] !== sv || F[i - 2] !== F[i + 1] || F[i - 1] !== F[i + 2]) continue;
+        var o = F[i - 3];
+        if (o > sv * 0.5 && o < sv * 2) return [i - 3, i];
+      }
+      return null;
     }
+    function okScale(v) { return v > 0.001 && v < 100; }
     function zoomStart() {
       zoomFrame = false;
       var e = zoomNow(), F = f64();
       if (!F) return;
-      if (zoomAddr && !(F[zoomAddr[0]] > 0.001 && F[zoomAddr[0]] < 100 && F[zoomAddr[0]] === F[zoomAddr[1]])) zoomAddr = null;
-      if (e === 1) { if (zoomAddr) zoom.natural = F[zoomAddr[0]]; return; }
+      if (zoomAddr && !(okScale(F[zoomAddr[0]]) && okScale(F[zoomAddr[1]]) && F[zoomAddr[0] + 1] === F[zoomAddr[1] + 1])) zoomAddr = null;
+      if (e === 1) { if (zoomAddr) zoom.natural = F[zoomAddr[1]]; return; }
       if (!zoomAddr) {
         if (!zoom.s || performance.now() - (zoom.scanAt || 0) < 1000) return;
         zoom.scanAt = performance.now();
@@ -811,15 +816,15 @@
         if (!zoomAddr) return;
         log("zoom: the core's scale at", zoomAddr[0] * 8);
       }
-      zoomNat = F[zoomAddr[0]]; zoom.natural = zoomNat;
-      F[zoomAddr[0]] = F[zoomAddr[1]] = zoomNat * e;
+      zoomNat = [F[zoomAddr[0]], F[zoomAddr[1]]]; zoom.natural = zoomNat[1];
+      F[zoomAddr[0]] = zoomNat[0] * e; F[zoomAddr[1]] = zoomNat[1] * e;
       zoomSet = true;
     }
     function zoomRestore() {
       if (!zoomSet) return;
       zoomSet = false;
       var F = f64();
-      if (F && zoomAddr) F[zoomAddr[0]] = F[zoomAddr[1]] = zoomNat;
+      if (F && zoomAddr) { F[zoomAddr[0]] = zoomNat[0]; F[zoomAddr[1]] = zoomNat[1]; }
     }
     function ringTargets() {
       var s = state.socket;
@@ -895,7 +900,7 @@
       return !!ctx;
     };
     // the wheel: the site gives it to the core with core.playerZoom (body.onmousewheel)
-    var pendingOut = null;
+    var pendingOut = null, pendingN = 0;
     function onWheel(ev) {
       if (!settings.zoom || !mainCtx) return;
       var t = ev.target;
@@ -904,9 +909,13 @@
       if (out) {
         if (zoom.extra < 1) { ev.stopImmediatePropagation(); zoom.extra = Math.max(0.03, zoom.extra * 0.9); return; }
         // the core's own zoom first: if it doesn't move, it's at its limit and ours starts
+        pendingN++;
         if (!pendingOut) {
           var s0 = zoom.natural || zoom.s;
-          pendingOut = setTimeout(function () { pendingOut = null; if ((zoom.natural || zoom.s) >= s0 * 0.995 && zoom.extra === 1) zoom.extra = 0.9; }, 250);
+          pendingOut = setTimeout(function () {
+            var n = pendingN; pendingOut = null; pendingN = 0;
+            if ((zoom.natural || zoom.s) >= s0 * 0.995 && zoom.extra === 1) zoom.extra = Math.max(0.03, Math.pow(0.9, n));
+          }, 250);
         }
       } else if (zoom.extra < 1) {
         ev.stopImmediatePropagation();
