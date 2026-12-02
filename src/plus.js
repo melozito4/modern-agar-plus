@@ -788,7 +788,8 @@
     // the scale it hands ctx.scale): at the first ctx.scale of a frame (the HUD's, after the core
     // worked the scale out, before it draws the world and picks what's in view) both copies get
     // natural x e; at the end of the frame the natural value goes back, so it never compounds. The
-    // core then draws and picks cells for that scale, and maps the mouse with it.
+    // core then draws and picks cells for that scale, and maps the mouse with it (measured: the
+    // mouse it sends is the point under the cursor as shown).
     var mainCtx = null, zoomFrame = false, zoomAddr = null, zoomNat = 0, zoomSet = false;
     function zoomNow() { return settings.zoom ? zoom.extra : 1; }
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
