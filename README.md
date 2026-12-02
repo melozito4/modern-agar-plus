@@ -5,7 +5,7 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 
 - **Multibox**: a second cell on a second connection to the same server (or party). Both cells are on
   screen at once. **Tab** switches which one you control (cell 2 only spawns with Tab); the other one keeps
-  heading for the last point the mouse gave it. The controlled cell has a **pink ring**. **Z** (respawn)
+  heading for the last point the mouse gave it. The controlled cell is drawn with a **pink border** (in place of the core's own border, and of the yellow outline parties give your cells). **Z** (respawn)
   restarts only the selected cell; the other plays on.
 - **Cell 2's account**: guest, Facebook or Google (a different account from cell 1's), with its own panel:
   profile, level/XP, coins, **Free Coins**, skins (equip) and boosts (activate).
