@@ -1084,8 +1084,10 @@
       zoom.scanAt = t;
       var full = !now && t - (zoom.fullAt || 0) > 10000;
       if (full) zoom.fullAt = t;
-      // the core's own scale: the last one read (the one drawn has our zoom in it)
-      var sv = zoom.natural || zoom.s;
+      // the core's own scale now: the one last drawn, without our zoom in it (the last one read from
+      // the block went stale once it was lost: a cell that grew, died or respawned changed the
+      // scale, and the block was never found again: no more zoom out)
+      var sv = zoom.s / (zoom.sApplied || 1);
       return findZoomAddr(full ? F : F.subarray(0, Math.min(F.length, 131072)), sv, zoom.cam);
     }
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
@@ -1118,6 +1120,20 @@
       return best;
     }
     function okScale(v) { return v > 0.001 && v < 100; }
+    // In the frame it draws, the block's current camera is exactly the camera the world is drawn
+    // at (measured: 0 off). A block that isn't, 3 frames running, isn't the core's view (any more):
+    // our zoom written there did nothing. Dropped; the next frame looks for it again.
+    var badCam = 0;
+    function zoomCheck(x, y) {
+      var F = zoomAddr && f64();
+      if (!F) return;
+      var a = zoomAddr[1], d = Math.min(Math.abs(F[a + 1] - x) + Math.abs(F[a + 2] - y), Math.abs(F[a + 1] + x) + Math.abs(F[a + 2] + y));
+      if (d < 1) { badCam = 0; return; }
+      if (++badCam < 3) return;
+      badCam = 0;
+      log("zoom: the block at " + zoomAddr[0] * 8 + " isn't the core's view (camera " + Math.round(d) + " off)");
+      zoomAddr = null; zoom.scanAt = 0;
+    }
     function zoomStart() {
       zoomFrame = false;
       zoom.applied = 1;
@@ -1141,7 +1157,7 @@
       if (e === 1) return;
       zoomNat = [F[zoomAddr[0]], F[zoomAddr[1]]];
       F[zoomAddr[0]] = zoomNat[0] * e; F[zoomAddr[1]] = zoomNat[1] * e;
-      zoomSet = true; zoom.applied = e;
+      zoomSet = zoomAddr; zoom.applied = e;
     }
     // The background grid: the core draws it before the world, in screen space (scale(natural),
     // translate(-its phase), fillRect with a 50-unit pattern over the screen plus one square), so
@@ -1206,9 +1222,9 @@
     }
     function zoomRestore() {
       if (!zoomSet) return;
+      var at = zoomSet, F = f64(); // where it was written (the block may have been dropped since)
       zoomSet = false;
-      var F = f64();
-      if (F && zoomAddr) { F[zoomAddr[0]] = zoomNat[0]; F[zoomAddr[1]] = zoomNat[1]; }
+      if (F) { F[at[0]] = zoomNat[0]; F[at[1]] = zoomNat[1]; }
     }
     function ringTargets() {
       var s = state.socket;
@@ -1232,7 +1248,7 @@
       };
       var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
       ctx.translate = function (x, y) {
-        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; }
+        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; if (ctx === mainCtx) zoomCheck(-x, -y); }
         lastTr = [x, y];
         return tr.call(ctx, x, y);
       };
@@ -1240,7 +1256,7 @@
         if (zoomFrame && ctx === mainCtx) zoomStart();
         var cw = ctx.canvas.width, ch = ctx.canvas.height;
         if (lastTr && Math.abs(lastTr[0] - cw / 2) < 2 && Math.abs(lastTr[1] - ch / 2) < 2 && a === b) {
-          lastTr = null; afterScale = true; zoom.s = a; zoom.at = performance.now();
+          lastTr = null; afterScale = true; zoom.s = a; zoom.sApplied = zoom.applied; zoom.at = performance.now();
         }
         lastTr = null;
         return sc.call(ctx, a, b);
