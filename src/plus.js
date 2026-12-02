@@ -223,8 +223,12 @@
     var self = this, idx = box.idx, op = b[0], t = box.t;
     var other = this.boxes[1 - idx];
     if (op === 16 || op === 32 || op === 18) aliasIds(b, box.ids, other ? other.world : null);
-    if (op === 16 && state.socket === this) fullmap.onBoxCells(box.world, b);
+    var fmPts = op === 16 && state.socket === this ? fullmap.onBoxCells(box.world, b) : null;
     box.world.apply(b);
+    // the spectators' copies where cells of ours just went or came: shown / hidden before this
+    // update reaches the core (left to the next 50 ms sweep, a cell leaving our view was gone for
+    // 25-50 ms: measured 10 of 31)
+    if (fmPts) fullmap.syncAround(fmPts, box.world, b);
     var merged = !!(other && this.boxes[idx] === box && this.known);
     if (op === 16) {
       this._toCore(merged ? mergeForCore(b, idx, [this.boxes[0] && this.boxes[0].world, this.boxes[1] && this.boxes[1].world],
@@ -839,13 +843,40 @@
     // view) is shown by the spectator at once: holding every change back 150 ms (or 300) left a gap
     // there, food at the edge of our view came and went.
     var eaten = [];
+    // before one of our connections' updates is applied: what it ate (kept hidden a moment), and
+    // where cells left it (the spectators show theirs there at once); null with the full map off
     function onBoxCells(world, u8) {
-      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), n = dv.getUint16(1, true), now = performance.now();
+      if (!sock || !specs.length) return null;
+      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), n = dv.getUint16(1, true), now = performance.now(), pts = [], ate = {};
       for (var i = 0; i < n; i++) {
-        var c = world.cells[dv.getUint32(3 + i * 8 + 4, true)];
+        var eid = dv.getUint32(3 + i * 8 + 4, true), c = world.cells[eid];
+        ate[eid] = 1;
         if (c) eaten.push({ x: c.x, y: c.y, size: c.size, at: now });
       }
       while (eaten.length && now - eaten[0].at > 600) eaten.shift();
+      cellUpdates(u8).gone.forEach(function (g) { var c = world.cells[g]; if (c && !ate[g]) pts.push({ x: c.x, y: c.y, r: c.size }); });
+      return pts;
+    }
+    // after it: where cells came to it (the spectators hide theirs at once), then every spectator
+    // cell near those places is looked at again
+    function syncAround(pts, world, u8) {
+      cellUpdates(u8).cells.forEach(function (c) { if (c.rgb) { var w = world.cells[c.id]; pts.push({ x: c.x, y: c.y, r: w ? w.size : 50 }); } });
+      var R = mapRect();
+      if (!pts.length || !R) return;
+      specs.forEach(function (sp) {
+        if (!sp || sp.cal) return;
+        var tile = tileRect(R, sp.k), ps = pts.filter(function (p) { return p.x >= tile[0] - 400 && p.x <= tile[2] + 400 && p.y >= tile[1] - 400 && p.y <= tile[3] + 400; });
+        if (!ps.length) return;
+        var near = [];
+        for (var id in sp.w.cells) {
+          var c = sp.w.cells[id];
+          for (var i = 0; i < ps.length; i++) {
+            var d = 60 + c.size + ps[i].r;
+            if (Math.abs(c.x - ps[i].x) <= d && Math.abs(c.y - ps[i].y) <= d) { near.push(+id); break; }
+          }
+        }
+        if (near.length) push(sp, near, null, true);
+      });
     }
     function justEaten(x, y, size, now) {
       for (var i = eaten.length - 1; i >= 0; i--) {
@@ -1016,7 +1047,7 @@
     // the core was cleared: what the spectators showed is gone
     function onCoreReset() { specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
-    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, COLS: COLS, ROWS: ROWS,
+    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS,
       pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
       framedWorlds: function () { return specs.filter(function (sp) { return sp && !sp.cal; }).map(function (sp) { return sp.w; }); },
       count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
