@@ -775,13 +775,15 @@
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
     // [scale a, camera x, camera y, scale b, camera x, camera y]: b is the scale it draws with (a is
     // its other copy, equal at rest); the camera twice is the signature
-    // Found by the camera (both copies hold it, close to where the core drew last frame) and the
-    // scale (close to the one it drew with: it changes every frame while zooming or growing).
+    // [target scale, target camera x, y, scale, camera x, y] (measured: at 36552 in today's core).
+    // Found by the camera (both copies hold about the same, close to where the core drew last frame)
+    // and the scale (close to the one it drew with: it changes every frame while zooming or growing).
+    function near(a, b) { return Math.abs(a - b) < 150; }
     function findZoomAddr(F, sv, cam) {
       var best = null, bestD = Infinity;
       for (var i = 3; i < F.length - 2; i++) {
         var a = F[i - 2];
-        if (a !== F[i + 1] || F[i - 1] !== F[i + 2] || !(F[i] > sv * 0.7 && F[i] < sv * 1.4)) continue;
+        if (!(F[i] > sv * 0.7 && F[i] < sv * 1.4) || !near(a, F[i + 1]) || !near(F[i - 1], F[i + 2]) || !a) continue;
         var b = F[i - 1], d = Math.min(Math.abs(a - cam[0]) + Math.abs(b - cam[1]), Math.abs(a + cam[0]) + Math.abs(b + cam[1]));
         if (d > 600 || !(F[i - 3] > sv * 0.5 && F[i - 3] < sv * 2)) continue;
         if (d < bestD) { bestD = d; best = [i - 3, i]; }
@@ -793,7 +795,7 @@
       zoomFrame = false;
       var e = zoomNow(), F = f64();
       if (!F) return;
-      if (zoomAddr && !(okScale(F[zoomAddr[0]]) && okScale(F[zoomAddr[1]]) && F[zoomAddr[0] + 1] === F[zoomAddr[1] + 1])) zoomAddr = null;
+      if (zoomAddr && !(okScale(F[zoomAddr[0]]) && okScale(F[zoomAddr[1]]) && near(F[zoomAddr[0] + 1], F[zoomAddr[1] + 1]))) zoomAddr = null;
       if (e === 1) { if (zoomAddr) zoom.natural = F[zoomAddr[1]]; return; }
       if (!zoomAddr) {
         if (!zoom.s || !zoom.cam || performance.now() - (zoom.scanAt || 0) < 1000) return;
