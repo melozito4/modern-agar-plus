@@ -14,7 +14,10 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 - **Server list** in place of the ad under the Play box: every server of your region and mode (found by
   asking `v4/findServer` a few times), the top 3 of each, click one to play there.
 - **FPS counter** and the script's version in the top-left corner; **uncapped FPS** (or 240 / 500 / vsync);
-  **unlimited zoom out**.
+  **unlimited zoom out** (the background grid zooms with it).
+- **Full map** (parties only): 18 more connections spectate in free roam, each parked over its part of the
+  map (3 x 6), and hand the core the cells your own connections aren't sent: zoom out and the whole map is
+  on screen. Only cells near the screen go to the core.
 - **Auto-update** on every page load, like Late2016agar.
 
 ## Install
@@ -46,8 +49,11 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
 - Unlimited zoom: the core never zooms out past *canvas width / 1920* and only draws what that view holds.
   Its scale lives in its wasm memory (found by value); it's multiplied by your zoom in the middle of each
   frame (after the core works it out, before it draws and picks the cells in view) and put back after the
-  frame. The core then maps the mouse with it too. The wheel moves the core's own zoom first; past its
-  limit, ours.
+  frame. The core maps the mouse with its own scale, though (measured: at zoom 0.2 its point was 5x
+  closer to the centre than the cursor, and with the cells far apart they went the wrong way), so the
+  mouse packet gets the point under the cursor, from the scale and camera of the frame drawn. The
+  background grid is drawn in screen space at the core's scale: it's scaled by the zoom around the
+  screen's centre. The wheel moves the core's own zoom first; past its limit, ours.
 - `boot.js` runs first (document-start): it notes the wasm memory and the core's canvas, and holds the
   game socket and the frame loop until the main script is loaded. Then the loader reads `config.json` at
   the newest commit of `main` (GitHub API, not cached; main's `config.json` if the API can't answer) and
@@ -58,7 +64,7 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
 - `src/boot.js` – the early hooks (socket, wasm memory, canvas, frame loop, master requests).
 - `src/proto.js` – the pure parts: crypto, LZ4, `Translator` (with `modern` output for today's core),
   `CoreLink`, frames, `World`, merge, account protobuf. Runs under Node for tests.
-- `src/plus.js` – the page: `GameSocket`, multibox, server list, zoom/ring/FPS, keys, UI.
+- `src/plus.js` – the page: `GameSocket`, multibox, full map, server list, zoom/ring/FPS, keys, UI.
 - `tools/build.js` – builds `userscript/modern-agar-plus.user.js`.
 - `test/` – `node --test test/proto.test.js`, `test/merge.test.js`, `test/build.test.js` (or `npm test`).
 
@@ -71,7 +77,8 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
   the core's (after Z on cell 1 with cell 2 alive, on a public server).
 - The camera follows both cells (the core centres on all of its own cells): with the cells far apart,
   zoom out.
-- Public servers close connections when one IP has many (code 1006); multibox only adds one.
+- Public servers close connections when one IP has many (code 1006); multibox only adds one. That's why
+  the full map is for parties only (2 + 18 connections).
 - Unlimited zoom depends on finding the core's scale in its memory: after a core update that changes its
   layout, it may stop working (the rest isn't affected).
 - Seen on 2026-12-02: party servers in **EU-London** refused every connection (also the official client);
