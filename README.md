@@ -15,9 +15,13 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
   asking `v4/findServer` a few times), the top 3 of each, click one to play there.
 - **FPS counter** and the script's version in the top-left corner; **uncapped FPS** (or 240 / 500 / vsync);
   **unlimited zoom out** (the background grid zooms with it).
-- **Full map** (parties only): 18 more connections spectate in free roam, each parked over its part of the
-  map (3 x 6), and hand the core the cells your own connections aren't sent: zoom out and the whole map is
-  on screen. Only cells near the screen go to the core.
+- **Full map**: 18 more connections spectate in free roam, each parked over its part of the map (3 x 6),
+  and hand the core the cells your own connections aren't sent: zoom out and the whole map is on screen.
+  Only cells near the screen go to the core. In parties a spectator's frame comes from the border; on
+  public servers (each connection's map mirrored and stretched) it's found from the food it sees in common
+  with ours or with spectators already placed, like Late2016agar (turned on from the menu: ~15 s).
+- **Skins**: every cell keeps its player id, which today's core needs to show that player's skin.
+- **Grid** on or off (Settings); off leaves the plain background.
 - **Auto-update** on every page load, like Late2016agar.
 
 ## Install
@@ -77,8 +81,10 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
   the core's (after Z on cell 1 with cell 2 alive, on a public server).
 - The camera follows both cells (the core centres on all of its own cells): with the cells far apart,
   zoom out.
-- Public servers close connections when one IP has many (code 1006); multibox only adds one. That's why
-  the full map is for parties only (2 + 18 connections).
+- Public servers close connections when one IP has many (code 1006); multibox only adds one, the full map
+  18 (2 + 18 in all): on a public server it may get your connections dropped.
+- Full map turned on mid-game on a public server: the spectators need our cells to see enough food to find
+  their frame (a tiny cell sees ~15): it can take a while.
 - Unlimited zoom depends on finding the core's scale in its memory: after a core update that changes its
   layout, it may stop working (the rest isn't affected).
 - Seen on 2026-12-02: party servers in **EU-London** refused every connection (also the official client);
