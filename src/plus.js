@@ -267,6 +267,9 @@
     var other = this.boxes[1], pts = [];
     if (!other) return b;
     other.own().forEach(function (id) { var c = other.world.cells[id]; if (c) pts.push(c); });
+    // cell 2 just spawned, its cells not here yet: can't tell its entry apart, none goes (an
+    // arrow the core got then stayed, pointing at where cell 2 had been)
+    if (other.t.ownIds.length && !pts.length) return null;
     try {
       var r = new P.Reader(b, 1), n = r.u16(), keep = [], drop = 0;
       for (var i = 0; i < n; i++) {
