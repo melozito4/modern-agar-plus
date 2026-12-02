@@ -392,7 +392,6 @@
       return;
     }
     if (op === 0) { this._spawn(new Uint8Array(u8)); return; }
-    if (op === 16 && u8.length >= 13) zoom.fixMouse(u8);
     this._sendPlain(u8);
   };
   // Play: right after connecting on a public server, a moment more (up to 4.5 s) for cell 2's frame
@@ -748,7 +747,7 @@
 
   // ---------------------------------------------------------------- canvas: frame rate, zoom, ring
   var fps = P.fps = { frames: 0, value: 0, rings: 0 };
-  var zoom = P.zoom = { extra: 1, cam: null, s: 1, natural: 0, fixMouse: function () {} };
+  var zoom = P.zoom = { extra: 1, cam: null, s: 1, natural: 0 };
   var ring = P.ring = { targets: null, matched: 0 };
   P.beforeFrame = [];
   (function () {
@@ -894,14 +893,6 @@
       var c = document.getElementById("canvas"), ctx = c && getContext.call(c, "2d");
       if (ctx && !ctx.__maplus) hook(ctx, c);
       return !!ctx;
-    };
-    // the core maps the mouse with its own scale (restored between frames), not the one shown
-    zoom.fixMouse = function (u8) {
-      var e = zoomNow();
-      if (e === 1 || !zoomAddr || !zoom.cam) return;
-      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), cx = zoom.cam[0], cy = zoom.cam[1];
-      dv.setInt32(1, Math.round(cx + (dv.getInt32(1, true) - cx) / e), true);
-      dv.setInt32(5, Math.round(cy + (dv.getInt32(5, true) - cy) / e), true);
     };
     // the wheel: the site gives it to the core with core.playerZoom (body.onmousewheel)
     var pendingOut = null;
