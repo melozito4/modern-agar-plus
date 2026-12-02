@@ -731,14 +731,19 @@
   var ring = P.ring = { targets: null, matched: 0 };
   P.beforeFrame = [];
   (function () {
-    var rAF = boot.rAF, pending = null, next = 0;
+    var rAF = boot.rAF, pending = null, next = 0, drew = false, idle = null;
+    // The site caps the core at 25 fps in the menu (core.setFpsCap(25)): its loop then returns
+    // without drawing most of the time. Only frames it drew count, and after one it didn't draw the
+    // next try waits a millisecond (a MessageChannel loop would spin a CPU core for nothing).
     function frame(cb, t) {
-      fps.frames++;
+      drew = false;
       ring.targets = settings.ring ? ringTargets() : null;
       ring.matched = 0;
       for (var hi = 0; hi < P.beforeFrame.length; hi++) { try { P.beforeFrame[hi](); } catch (er) {} }
       zoomFrame = true;
       try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; zoomFrame = false; zoomRestore(); }
+      if (drew) fps.frames++;
+      return drew;
     }
     var chan = new MessageChannel();
     chan.port1.onmessage = function () {
@@ -747,12 +752,13 @@
       if (cap < UNCAPPED && now < next) { chan.port2.postMessage(0); return; }
       pending = null;
       if (cap < UNCAPPED) next = Math.max(next + 1000 / cap, now - 1000 / cap);
-      frame(cb, now);
+      idle = !frame(cb, now);
     };
+    function kick() { if (idle) setTimeout(function () { chan.port2.postMessage(0); }, 1); else chan.port2.postMessage(0); }
     // the core's loop (boot.js tells it apart): uncapped or capped on a MessageChannel, or vsync
     boot.onFrame = function (cb) {
       if (!+settings.fps || document.hidden) return rAF(function (t) { frame(cb, t); });
-      pending = cb; chan.port2.postMessage(0);
+      pending = cb; kick();
       return 0;
     };
 
@@ -831,7 +837,7 @@
         lastTr = null;
         return sc.call(ctx, a, b);
       };
-      ctx.save = function () { depth++; return sv.call(ctx); };
+      ctx.save = function () { depth++; if (ctx === mainCtx) drew = true; return sv.call(ctx); };
       ctx.restore = function () {
         var r = rs.call(ctx);
         depth--;
@@ -1091,12 +1097,16 @@
       grab = null; refresh();
     }, true);
     function mount() {
-      var slot = document.getElementById("agar-io_300x250");
-      if (!slot || document.getElementById("maplus")) return !!slot;
+      // in the Play column, where the ad under the Play box is (that box is hidden: ad blockers hide
+      // it anyway, and the panel inside it went with it)
+      if (document.getElementById("maplus")) return true;
+      var slot = document.getElementById("agar-io_300x250"), play = document.getElementById("mainui-play");
+      var after = slot || play;
+      if (!after || !after.parentNode) return false;
       var css = document.createElement("style");
       css.textContent =
-        "#agar-io_300x250>:not(#maplus){display:none!important}" +
-        "#maplus{position:relative;z-index:5;width:100%;height:100%;box-sizing:border-box;padding:8px 10px;font:13px Ubuntu,Arial,sans-serif;color:#333;text-align:left;display:flex;flex-direction:column}" +
+        "#agar-io_300x250{display:none!important}" +
+        "#maplus{position:relative;z-index:5;width:325px;height:285px;margin-top:5px;background:#fff;border-radius:10px;box-sizing:border-box;padding:8px 10px;font:13px Ubuntu,Arial,sans-serif;color:#333;text-align:left;display:flex;flex-direction:column}" +
         "#maplus button{font:12px Ubuntu,Arial,sans-serif;border:1px solid #ccc;background:#f7f7f7;border-radius:4px;padding:2px 6px;cursor:pointer;color:#333}" +
         "#maplus button:hover{border-color:#54c800}#maplus button[disabled]{opacity:.5;cursor:default}" +
         "#maplus .mp-tabs{display:flex;gap:4px;margin-bottom:6px}#maplus .mp-tabs button{flex:1;font-weight:bold}" +
@@ -1121,7 +1131,7 @@
       root.addEventListener("change", onChange);
       // the menu's own keys (space, w…) shouldn't fire while typing / clicking here
       root.addEventListener("keydown", function (e) { e.stopPropagation(); });
-      slot.appendChild(root);
+      after.parentNode.insertBefore(root, after.nextSibling);
       refresh();
       return true;
     }
