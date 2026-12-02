@@ -392,7 +392,6 @@
       return;
     }
     if (op === 0) { this._spawn(new Uint8Array(u8)); return; }
-    if (op === 16 && u8.length >= 13) zoom.fixMouse(u8);
     this._sendPlain(u8);
   };
   // Play: right after connecting on a public server, a moment more (up to 4.5 s) for cell 2's frame
@@ -748,7 +747,7 @@
 
   // ---------------------------------------------------------------- canvas: frame rate, zoom, ring
   var fps = P.fps = { frames: 0, value: 0, rings: 0 };
-  var zoom = P.zoom = { extra: 1, cam: null, s: 1, fixMouse: function () {} };
+  var zoom = P.zoom = { extra: 1, cam: null, s: 1, natural: 0 };
   var ring = P.ring = { targets: null, matched: 0 };
   P.beforeFrame = [];
   (function () {
@@ -763,11 +762,9 @@
       fps.frames++;
       ring.targets = settings.ring ? ringTargets() : null;
       ring.matched = 0;
-      // unlimited zoom: the core draws a canvas 1/e times bigger (see fakeSize), shown at e
       for (var hi = 0; hi < P.beforeFrame.length; hi++) { try { P.beforeFrame[hi](); } catch (er) {} }
-      var e = zoomNow();
-      if (e !== 1 && mainCtx) mainCtx.setTransform(e, 0, 0, e, 0, 0);
-      try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; if (e !== 1 && mainCtx) mainCtx.setTransform(1, 0, 0, 1, 0, 0); }
+      zoomFrame = true;
+      try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; zoomFrame = false; zoomRestore(); }
     }
     var chan = new MessageChannel();
     chan.port1.onmessage = function () {
@@ -785,25 +782,43 @@
       return 0;
     };
 
-    // Unlimited zoom. The core zooms out only so far, and it only draws what fits its canvas. Its
-    // canvas (#canvas) reports a size 1/e times the real one to the core (canvas.width/height,
-    // read by its glue every frame), each frame is drawn under setTransform(e), and the mouse the
-    // core sends is put back where it really points (the core maps the mouse with the real pixel
-    // ratio). The wheel: the core's own zoom first; past its limit (it stops moving), ours.
-    var mainCtx = null, mainCanvas = null;
-    function zoomNow() { return settings.zoom && mainCanvas ? zoom.extra : 1; }
-    function fakeSize(canvas) {
-      var proto = HTMLCanvasElement.prototype, dw = Object.getOwnPropertyDescriptor(proto, "width"), dh = Object.getOwnPropertyDescriptor(proto, "height");
-      if (!dw || !dh) return;
-      mainCanvas = canvas;
-      Object.defineProperty(canvas, "width", { configurable: true,
-        get: function () { var w = dw.get.call(this), e = zoomNow(); return e === 1 ? w : Math.round(w / e); },
-        set: function (v) { dw.set.call(this, v); } });
-      Object.defineProperty(canvas, "height", { configurable: true,
-        get: function () { var h = dh.get.call(this), e = zoomNow(); return e === 1 ? h : Math.round(h / e); },
-        set: function (v) { dh.set.call(this, v); } });
-      zoom.realW = function () { return dw.get.call(canvas); };
-      zoom.realH = function () { return dh.get.call(canvas); };
+    // Unlimited zoom. The core zooms out only so far (its scale stays >= canvas width / 1920) and
+    // only draws what that view holds. Its scale lives in its memory (two f64 copies, found by value:
+    // the scale it hands ctx.scale): at the first ctx.scale of a frame (the HUD's, after the core
+    // worked the scale out, before it draws the world and picks what's in view) both copies get
+    // natural x e; at the end of the frame the natural value goes back, so it never compounds. The
+    // core then draws and picks cells for that scale, and maps the mouse with it.
+    var mainCtx = null, zoomFrame = false, zoomAddr = null, zoomNat = 0, zoomSet = false;
+    function zoomNow() { return settings.zoom ? zoom.extra : 1; }
+    function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
+    function findZoomAddr(F, sv) {
+      var out = [];
+      for (var i = 0; i < F.length && out.length < 2; i++) if (F[i] === sv) out.push(i);
+      // the two copies sit 24 bytes apart (scale, camera x, camera y, scale)
+      return out.length === 2 && out[1] - out[0] === 3 ? out : null;
+    }
+    function zoomStart() {
+      zoomFrame = false;
+      var e = zoomNow(), F = f64();
+      if (!F) return;
+      if (zoomAddr && !(F[zoomAddr[0]] > 0.001 && F[zoomAddr[0]] < 100 && F[zoomAddr[0]] === F[zoomAddr[1]])) zoomAddr = null;
+      if (e === 1) { if (zoomAddr) zoom.natural = F[zoomAddr[0]]; return; }
+      if (!zoomAddr) {
+        if (!zoom.s || performance.now() - (zoom.scanAt || 0) < 1000) return;
+        zoom.scanAt = performance.now();
+        zoomAddr = findZoomAddr(F, zoom.s);
+        if (!zoomAddr) return;
+        log("zoom: the core's scale at", zoomAddr[0] * 8);
+      }
+      zoomNat = F[zoomAddr[0]]; zoom.natural = zoomNat;
+      F[zoomAddr[0]] = F[zoomAddr[1]] = zoomNat * e;
+      zoomSet = true;
+    }
+    function zoomRestore() {
+      if (!zoomSet) return;
+      zoomSet = false;
+      var F = f64();
+      if (F && zoomAddr) F[zoomAddr[0]] = F[zoomAddr[1]] = zoomNat;
     }
     function ringTargets() {
       var s = state.socket;
@@ -821,7 +836,7 @@
     };
     function hook(ctx, canvas) {
       ctx.__maplus = true;
-      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; fakeSize(canvas); }
+      if (canvas && canvas.id === "canvas" && !mainCtx) mainCtx = ctx;
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
       var sc = ctx.scale, tr = ctx.translate;
       var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, pendingRing = null, ringDepth = -1;
@@ -831,6 +846,7 @@
         return tr.call(ctx, x, y);
       };
       ctx.scale = function (a, b) {
+        if (zoomFrame && ctx === mainCtx) zoomStart();
         var cw = ctx.canvas.width, ch = ctx.canvas.height;
         if (lastTr && Math.abs(lastTr[0] - cw / 2) < 2 && Math.abs(lastTr[1] - ch / 2) < 2 && a === b) {
           lastTr = null; afterScale = true; zoom.s = a; zoom.at = performance.now();
@@ -877,30 +893,19 @@
       if (ctx && !ctx.__maplus) hook(ctx, c);
       return !!ctx;
     };
-    // The core put the mouse at x = cam + (px - W'/2) / s for a pixel px of its (bigger) canvas
-    // W' = W / e, but that pixel shows the point cam + (px / e - W'/2) / s.
-    zoom.mouseFix = true;
-    zoom.fixMouse = function (u8) {
-      var e = zoomNow();
-      if (e === 1 || !zoom.cam || !zoom.mouseFix) return;
-      var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), cx = zoom.cam[0], cy = zoom.cam[1], s = zoom.s || 1;
-      var W2 = zoom.realW() / e / 2, H2 = zoom.realH() / e / 2;
-      dv.setInt32(1, Math.round(cx + (dv.getInt32(1, true) - cx) / e + W2 * (1 / e - 1) / s), true);
-      dv.setInt32(5, Math.round(cy + (dv.getInt32(5, true) - cy) / e + H2 * (1 / e - 1) / s), true);
-    };
     // the wheel: the site gives it to the core with core.playerZoom (body.onmousewheel)
     var pendingOut = null;
     function onWheel(ev) {
-      if (!settings.zoom || !mainCanvas) return;
+      if (!settings.zoom || !mainCtx) return;
       var t = ev.target;
-      if (t !== mainCanvas && t !== document.body && t !== document.documentElement) return;
+      if (t !== mainCtx.canvas && t !== document.body && t !== document.documentElement) return;
       var out = (ev.deltaY !== undefined ? ev.deltaY > 0 : ev.wheelDelta < 0);
       if (out) {
-        if (zoom.extra < 1) { ev.stopImmediatePropagation(); zoom.extra = Math.max(0.05, zoom.extra * 0.9); return; }
+        if (zoom.extra < 1) { ev.stopImmediatePropagation(); zoom.extra = Math.max(0.03, zoom.extra * 0.9); return; }
         // the core's own zoom first: if it doesn't move, it's at its limit and ours starts
         if (!pendingOut) {
-          var s0 = zoom.s;
-          pendingOut = setTimeout(function () { pendingOut = null; if (zoom.s >= s0 * 0.995 && zoom.extra === 1) zoom.extra = 0.9; }, 250);
+          var s0 = zoom.natural || zoom.s;
+          pendingOut = setTimeout(function () { pendingOut = null; if ((zoom.natural || zoom.s) >= s0 * 0.995 && zoom.extra === 1) zoom.extra = 0.9; }, 250);
         }
       } else if (zoom.extra < 1) {
         ev.stopImmediatePropagation();
