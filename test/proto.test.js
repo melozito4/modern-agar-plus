@@ -125,7 +125,7 @@ test("Translator.modern: leaderboard, teams, minimap pass through; border keeps 
   assert.deepStrictEqual(t.xf, { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 });
 });
 
-test("Translator.modern: cells lose the player id bytes, no nick added; unknown core ops go out", () => {
+test("Translator.modern: cells keep the player id (today's core finds skins by it), no nick added; unknown core ops go out", () => {
   const { t, send } = serverPair();
   t.modern = true; t.injectNick = false;
   t.ownIds = [5];
@@ -134,10 +134,17 @@ test("Translator.modern: cells lose the player id bytes, no nick added; unknown 
   assert.deepStrictEqual(r.cells.map((c) => c.id), [5]);
   assert.strictEqual(t.playerId, 99);
   const c = out.toCore[0];
-  // id(4) x(4) y(4) size(2) flags ext rgb(3) then 0 terminator: no name, no pid
+  // id(4) x(4) y(4) size(2) flags ext rgb(3) pid(4) then 0 terminator: no name
   assert.strictEqual(c[3 + 14], 0x82);
-  assert.strictEqual(c[3 + 15], 0);
-  assert.strictEqual(new DataView(c.buffer).getUint32(3 + 19, true), 0);
+  assert.strictEqual(c[3 + 15], 4);
+  assert.strictEqual(new DataView(c.buffer).getUint32(3 + 19, true), 99);
+  assert.strictEqual(new DataView(c.buffer).getUint32(3 + 23, true), 0);
+  // the world keeps it, and gives it back in a snapshot
+  const w = new P.World(); w.apply(c);
+  assert.strictEqual(w.cells[5].pid, 99);
+  const snap = w.snapshot([])[0], w2 = new P.World(); w2.apply(snap);
+  assert.strictEqual(w2.cells[5].pid, 99);
+  assert.deepStrictEqual(P.cellUpdates(snap).cells.map((x) => x.id), [5]);
   t.fromCore(new Uint8Array([0, 66, 0])); // spawn as it is
   assert.strictEqual(t.nick, "B");
   assert.strictEqual(t.fromCore(new Uint8Array([22])).toServer.length, 1);

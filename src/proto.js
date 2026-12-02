@@ -151,6 +151,17 @@
     this.stats = { in: {}, out: {}, dropIn: {}, dropOut: {} };
   }
 
+  // A cell record after its flags: [ext] [rgb] [skin] [name] [player id: u32 when ext & 0x04].
+  // Today's core takes the player id (it finds the player's skin by it: without it every cell got
+  // the skin of the one playing); the 2016 core didn't. Returns the player id (or 0).
+  function skipTail(r, fl) {
+    var ext = fl & 0x80 ? r.u8() : 0;
+    if (fl & 0x02) r.p += 3;
+    if (fl & 0x04) r.strBytes();
+    if (fl & 0x08) r.strBytes();
+    if (ext & 0x04) return r.u32();
+    return 0;
+  }
   // shift the x/y of every cell in a 2016-format cell update (in place)
   function shiftCells(u8, dx, dy) {
     var r = new Reader(u8, 1), dv = r.v;
@@ -162,10 +173,7 @@
       dv.setInt32(r.p + 4, dv.getInt32(r.p + 4, true) + dy, true);
       r.p += 10;
       var fl = r.u8();
-      if (fl & 0x80) r.p++;
-      if (fl & 0x02) r.p += 3;
-      if (fl & 0x04) r.strBytes();
-      if (fl & 0x08) r.strBytes();
+      skipTail(r, fl);
     }
     return u8;
   }
@@ -193,10 +201,7 @@
       dv.setInt32(r.p + 4, Math.round(q[1]), true);
       r.p += 10;
       var fl = r.u8();
-      if (fl & 0x80) r.p++;
-      if (fl & 0x02) r.p += 3;
-      if (fl & 0x04) r.strBytes();
-      if (fl & 0x08) r.strBytes();
+      skipTail(r, fl);
     }
     return u8;
   }
@@ -482,7 +487,8 @@
         // the cell's player id: every player's cells carry it (in parties at least), so it's ours
         // only on our own cells; on the others it names that player on the leaderboard
         var pid = new DataView(u8.buffer, u8.byteOffset).getUint32(r.p, true);
-        needsRewrite = true; r.p += 4;
+        if (!this.modern || (this.colorFor && (fl & 0x02))) needsRewrite = true;
+        r.p += 4;
         if (own.indexOf(id) >= 0) this.playerId = pid;
         else if (name && name.length) this.lbNames[pid] = name.slice();
       }
@@ -515,7 +521,7 @@
       if (isOwn && ((flags & 0x08) || inject)) named[cid] = 1;
       w.bytes(u8.subarray(start, start + 14));            // id, x, y, size
       w.u8(inject ? flags | 0x08 : flags);
-      if (flags & 0x80) w.u8(ex & ~0x04);
+      if (flags & 0x80) w.u8(this.modern ? ex : ex & ~0x04);
       var rgb = null;
       if (this.colorFor && (flags & 0x02)) {
         var raw = u8[mid] + "," + u8[mid + 1] + "," + u8[mid + 2];
@@ -528,6 +534,7 @@
       if (rgb) { w.bytes(rgb); w.bytes(u8.subarray(mid + 3, nameStart)); } // the shared colour, skin
       else w.bytes(u8.subarray(mid, nameStart));                           // rgb, skin
       if (inject) { w.bytes(nick); w.u8(0); } else w.bytes(u8.subarray(nameStart, end));
+      if (this.modern && (ex & 0x04)) w.bytes(u8.subarray(end, end + 4)); // the player id
     }
     w.bytes(u8.subarray(r.p)); // u16 removal count + ids
     return w.out();
@@ -802,12 +809,12 @@
       c.ppx = c.px; c.ppy = c.py; c.px = c.x; c.py = c.y; c.t = tick;
       c.x = dv.getInt32(r.p, true); c.y = dv.getInt32(r.p + 4, true); c.size = dv.getUint16(r.p + 8, true);
       r.p += 10;
-      var fl = r.u8();
-      if (fl & 0x80) r.p++;
+      var fl = r.u8(), ext = fl & 0x80 ? r.u8() : 0;
       c.flags = fl & 0x31; // virus, agitated, ejected mass
       if (fl & 0x02) { c.rgb = u8.slice(r.p, r.p + 3); r.p += 3; }
       if (fl & 0x04) c.skin = r.strBytes().slice();
       if (fl & 0x08) c.name = r.strBytes().slice();
+      if (ext & 0x04) c.pid = r.u32();
     }
     if (r.left() >= 2) {
       var n = r.u16();
@@ -821,11 +828,7 @@
     if (this.border) out.push(new Uint8Array(this.border));
     var w = new Writer().u8(16).u8(0).u8(0), cells = this.cells;
     for (var id in cells) {
-      var c = cells[id], fl = c.flags | 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0);
-      w.u32(+id).u32(c.x | 0).u32(c.y | 0).u8(c.size & 255).u8((c.size >> 8) & 255).u8(fl);
-      w.bytes(c.rgb || [128, 128, 128]);
-      if (fl & 0x04) w.bytes(c.skin).u8(0);
-      if (fl & 0x08) w.bytes(c.name).u8(0);
+      cellRecord(w, +id, cells[id], true);
     }
     w.u32(0).u8(0).u8(0);
     out.push(w.out());
@@ -834,6 +837,18 @@
     if (this.teams) out.push(new Uint8Array(this.teams));
     return out;
   };
+  // a cell record (2016 layout plus the player id): full (colour, skin, name) or position/size only
+  function cellRecord(w, id, c, full) {
+    var fl = (c.flags || 0) | (full ? 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0) : 0) | (full && c.pid ? 0x80 : 0);
+    w.u32(id).u32(c.x | 0).u32(c.y | 0).u8(c.size & 255).u8((c.size >> 8) & 255).u8(fl);
+    if (!full) return w;
+    if (fl & 0x80) w.u8(0x04);
+    w.bytes(c.rgb || [128, 128, 128]);
+    if (fl & 0x04) w.bytes(c.skin).u8(0);
+    if (fl & 0x08) w.bytes(c.name).u8(0);
+    if (fl & 0x80) w.u32(c.pid);
+    return w;
+  }
   // where our cells are (average weighted by size), to keep an idle cell still
   World.prototype.center = function (ownIds) {
     var sx = 0, sy = 0, sw = 0;
@@ -883,19 +898,19 @@
       if (!id) break;
       r.p += 10;
       var fl = r.u8();
-      if (fl & 0x80) r.p++;
-      if (fl & 0x02) r.p += 3;
-      if (fl & 0x04) r.strBytes();
-      if (fl & 0x08) r.strBytes();
+      var recPid = skipTail(r, fl);
       var mine = ownerOf(id) === idx;
       if (known[id]) { if (mine) w.bytes(u8.subarray(start, r.p)); continue; }
       if (dead && dead[id]) continue; // gone: not back
       var a = worlds[idx].cells[id] || {}, b = (other && other.cells[id]) || {};
-      var rgb = a.rgb || b.rgb, skin = a.skin || b.skin, name = a.name || b.name;
-      var nf = (fl & 0x31) | 0x02 | (skin && skin.length ? 0x04 : 0) | (name && name.length ? 0x08 : 0);
-      w.bytes(u8.subarray(start, start + 14)).u8(nf).bytes(rgb || [128, 128, 128]);
+      var rgb = a.rgb || b.rgb, skin = a.skin || b.skin, name = a.name || b.name, pid = recPid || a.pid || b.pid;
+      var nf = (fl & 0x31) | 0x02 | (skin && skin.length ? 0x04 : 0) | (name && name.length ? 0x08 : 0) | (pid ? 0x80 : 0);
+      w.bytes(u8.subarray(start, start + 14)).u8(nf);
+      if (pid) w.u8(0x04);
+      w.bytes(rgb || [128, 128, 128]);
       if (nf & 0x04) w.bytes(skin).u8(0);
       if (nf & 0x08) w.bytes(name).u8(0);
+      if (pid) w.u32(pid);
       known[id] = 1;
     }
     w.u32(0);
@@ -978,10 +993,7 @@
       put(at, core(id, dv.getInt32(r.p, true), dv.getInt32(r.p + 4, true), dv.getUint16(r.p + 8, true), u8[r.p + 10]));
       r.p += 10;
       var fl = r.u8();
-      if (fl & 0x80) r.p++;
-      if (fl & 0x02) r.p += 3;
-      if (fl & 0x04) r.strBytes();
-      if (fl & 0x08) r.strBytes();
+      skipTail(r, fl);
     }
     if (r.left() >= 2) {
       var n = r.u16();
@@ -1094,10 +1106,7 @@
       if (!r.u32()) break;
       r.p += 10;
       var fl = r.u8();
-      if (fl & 0x80) r.p++;
-      if (fl & 0x02) r.p += 3;
-      if (fl & 0x04) r.strBytes();
-      if (fl & 0x08) r.strBytes();
+      skipTail(r, fl);
     }
     if (r.left() >= 2) { var n = r.u16(); for (i = 0; i < n && r.left() >= 4; i++) out.push(r.u32()); }
     return out;
@@ -1110,11 +1119,11 @@
     while (r.left() >= 4) {
       var id = r.u32(); if (!id) break;
       var x = r.i32(), y = r.i32(); r.p += 2;
-      var fl = r.u8(), rgb = null;
-      if (fl & 0x80) r.p++;
+      var fl = r.u8(), rgb = null, ext = fl & 0x80 ? r.u8() : 0;
       if (fl & 0x02) { rgb = u8.slice(r.p, r.p + 3); r.p += 3; }
       if (fl & 0x04) r.strBytes();
       if (fl & 0x08) r.strBytes();
+      if (ext & 0x04) r.p += 4;
       cells.push({ id: id, x: x, y: y, rgb: rgb });
     }
     if (r.left() >= 2) { var n = r.u16(); for (i = 0; i < n && r.left() >= 4; i++) gone.push(r.u32()); }
@@ -1217,7 +1226,7 @@
     pbEncode: pbEncode, pbDecode: pbDecode, Account: Account, SkinBook: SkinBook, World: World, mergeForCore: mergeForCore, shiftCells: shiftCells,
     xfPt: xfPt, xfInv: xfInv, xfRect: xfRect, xfCells: xfCells, xfPacket: xfPacket, fitFrames: fitFrames, aliasIds: aliasIds,
     dedupeBoxes: dedupeBoxes, tickDistance: tickDistance, findGhosts: findGhosts, cellsGone: cellsGone,
-    cellUpdates: cellUpdates, stuckOwn: stuckOwn, XF_MATS: XF_MATS, Reader: Reader, Writer: Writer, pbStr: pbStr
+    cellUpdates: cellUpdates, cellRecord: cellRecord, skipTail: skipTail, stuckOwn: stuckOwn, XF_MATS: XF_MATS, Reader: Reader, Writer: Writer, pbStr: pbStr
   };
   root.MAPlus = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

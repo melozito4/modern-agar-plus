@@ -802,16 +802,8 @@
       if (h.v) { if (now - h.at < HOLD) return true; h.v = false; }
       return false;
     }
-    // a cell record for the core: full the first time, position and size after
-    function record(w, sid, c, full) {
-      var fl = (c.flags || 0) | (full ? 0x02 | (c.skin && c.skin.length ? 0x04 : 0) | (c.name && c.name.length ? 0x08 : 0) : 0);
-      w.u32(sid).u32(c.x | 0).u32(c.y | 0).u8(c.size & 255).u8((c.size >> 8) & 255).u8(fl);
-      if (full) {
-        w.bytes(c.rgb || [128, 128, 128]);
-        if (fl & 0x04) w.bytes(c.skin).u8(0);
-        if (fl & 0x08) w.bytes(c.name).u8(0);
-      }
-    }
+    // a cell record for the core: full the first time (with its player id: its skin), position and size after
+    function record(w, sid, c, full) { P.cellRecord(w, sid, c, full); }
     // the core's view (the last frame drawn) and half a screen around it
     function inCoreView(x, y, size) {
       var cv = zoom.canvas, cam = zoom.cam, s = zoom.s;
