@@ -238,6 +238,7 @@
         var ghosts = findGhosts(coreOwn, this.ghostSince || (this.ghostSince = {}), this.boxes, now);
         if (ghosts.length) { log("multibox: ghost cells", ghosts.join(",")); this._drop(ghosts, true); }
       }
+      this._ownFix(now);
     } else if (op === 32) this._toCore(b);
     else if (op === 20) {
       this._toCore(b);
@@ -252,6 +253,24 @@
       if (box.wasAlive && !alive && this.active === idx) multibox.onDeath(this, idx);
       box.wasAlive = alive;
     }
+  };
+  // The core's camera centres on the cells it holds as ours (op 32). A cell of ours taken off the
+  // core (a duplicate, a ghost check) and sent again later comes back as anyone's cell: the camera
+  // then followed only the other one, far from both (measured: 2900 units off; op 32 again put it
+  // back between them at once). Every 100 ms, our live cells the core has get op 32 again if it
+  // doesn't hold them as ours.
+  GameSocket.prototype._ownFix = function (now) {
+    if (now - (this._ownFixAt || 0) < 100) return;
+    this._ownFixAt = now;
+    var self = this;
+    this.boxes.forEach(function (b) {
+      if (!b || b.cal) return;
+      b.own().forEach(function (id) {
+        if (!self.coreCells[id] || self.coreOwn[id] || self.dead[id]) return;
+        log("multibox: cell", id, "of cell " + (b.idx + 1) + " is ours again for the core's camera");
+        self._toCore(new Writer().u8(32).u32(id).out());
+      });
+    });
   };
   function isIdentity(xf) { return !xf || (xf.a === 1 && xf.d === 1 && !xf.b && !xf.c && !xf.tx && !xf.ty && (xf.sx || 1) === 1 && (xf.sy || 1) === 1); }
 
@@ -1058,36 +1077,42 @@
     }
     // where to look for the scale: its block sat at 36552 every time; the first MB is scanned often
     // (cheap), the whole memory only now and then (~30 ms)
-    function scan(F) {
-      var now = performance.now();
-      if (!zoom.s || !zoom.cam || now - (zoom.scanAt || 0) < 250) return null;
-      zoom.scanAt = now;
-      var full = now - (zoom.fullAt || 0) > 10000;
-      if (full) zoom.fullAt = now;
-      return findZoomAddr(full ? F : F.subarray(0, Math.min(F.length, 131072)), zoom.s, zoom.cam);
+    // (now: right away, after the block was lost)
+    function scan(F, now) {
+      var t = performance.now();
+      if (!zoom.s || !zoom.cam || (!now && t - (zoom.scanAt || 0) < 250)) return null;
+      zoom.scanAt = t;
+      var full = !now && t - (zoom.fullAt || 0) > 10000;
+      if (full) zoom.fullAt = t;
+      // the core's own scale: the last one read (the one drawn has our zoom in it)
+      var sv = zoom.natural || zoom.s;
+      return findZoomAddr(full ? F : F.subarray(0, Math.min(F.length, 131072)), sv, zoom.cam);
     }
     function f64() { var m = wasm.memory; return m ? (zoom.F && zoom.F.buffer === m.buffer ? zoom.F : (zoom.F = new Float64Array(m.buffer))) : null; }
-    // [scale a, camera x, camera y, scale b, camera x, camera y]: b is the scale it draws with (a is
-    // its other copy, equal at rest); the camera twice is the signature
     // [target scale, target camera x, y, scale, camera x, y] (measured: at 36552 in today's core).
-    // Found by the camera (both copies hold about the same, close to where the core drew last frame)
-    // and the scale (close to the one it drew with: it changes every frame while zooming or growing).
-    function near(a, b) { return Math.abs(a - b) < 150; }
+    // Found by the camera (the current one is close to where the core drew last frame) and the
+    // scale (close to the core's own: it changes every frame while zooming or growing). The target
+    // camera can be thousands of units off the current one for a moment: the centre of our cells
+    // jumps when one of them spawns or dies (asking for both close together lost the block then,
+    // and the frames went without our zoom until it was found again: sudden zoom-ins).
     function camDist(a, b, cam) { return Math.min(Math.abs(a - cam[0]) + Math.abs(b - cam[1]), Math.abs(a + cam[0]) + Math.abs(b + cam[1])); }
-    // still the core's view: its camera is where the core last drew (a table of small numbers
-    // matched once, with the camera near the map's centre)
+    function onMap(v) { return v === v && Math.abs(v) < 50000; }
+    // still the core's view: sane scales (the current one near the last read: it moves smoothly)
+    // and cameras on the map
     function zoomAddrOk(F) {
-      var a = zoomAddr;
-      return okScale(F[a[0]]) && okScale(F[a[1]]) && near(F[a[0] + 1], F[a[1] + 1]) && (!zoom.cam || camDist(F[a[1] + 1], F[a[1] + 2], zoom.cam) < 400);
+      var a = zoomAddr, s1 = F[a[1]], nat = zoom.natural;
+      if (!okScale(F[a[0]]) || !okScale(s1) || (nat && (s1 > nat * 4 || s1 < nat / 4))) return false;
+      return onMap(F[a[0] + 1]) && onMap(F[a[0] + 2]) && onMap(F[a[1] + 1]) && onMap(F[a[1] + 2]);
     }
     function findZoomAddr(F, sv, cam) {
       var best = null, bestD = Infinity;
       for (var i = 3; i < F.length - 2; i++) {
-        var a = F[i - 2];
-        if (!(F[i] > sv * 0.7 && F[i] < sv * 1.4) || !near(a, F[i + 1]) || !near(F[i - 1], F[i + 2]) || !a) continue;
-        var b = F[i - 1], d = camDist(a, b, cam);
+        if (!(F[i] > sv * 0.7 && F[i] < sv * 1.4)) continue;
+        var x = F[i + 1], y = F[i + 2], tx = F[i - 2], ty = F[i - 1];
+        if (!x || !onMap(tx) || !onMap(ty) || Math.abs(tx - x) > 8000 || Math.abs(ty - y) > 8000) continue;
+        var d = camDist(x, y, cam);
         // not near the map's centre: there the camera matches tables of small numbers
-        if (d > 600 || Math.abs(a) + Math.abs(b) < 50 || !(F[i - 3] > sv * 0.5 && F[i - 3] < sv * 2)) continue;
+        if (d > 1500 || Math.abs(x) + Math.abs(y) < 50 || !(F[i - 3] > sv * 0.25 && F[i - 3] < sv * 4)) continue;
         if (d < bestD) { bestD = d; best = [i - 3, i]; }
       }
       return best;
@@ -1099,7 +1124,10 @@
       var F = f64();
       if (!F) return;
       zoomStep();
-      if (zoomAddr && !zoomAddrOk(F)) zoomAddr = null;
+      if (zoomAddr && !zoomAddrOk(F)) {
+        zoomAddr = null;
+        if (settings.zoom) { zoomAddr = scan(F, true); log("zoom: the core's scale lost, " + (zoomAddr ? "found again at " + zoomAddr[0] * 8 : "not found")); }
+      }
       // found ahead of time (while playing), so the wheel's hand-over doesn't wait for it
       if (!zoomAddr && settings.zoom) { zoomAddr = scan(F); if (zoomAddr) log("zoom: the core's scale at", zoomAddr[0] * 8); }
       if (!zoomAddr) return;
@@ -1119,14 +1147,49 @@
     // translate(-its phase), fillRect with a 50-unit pattern over the screen plus one square), so
     // it kept the core's own scale. With our zoom: the same, scaled by it around the screen's
     // centre (where the camera is), over the whole screen. Squares under 8 px fade, under 2.5 px
-    // there's no grid (a grey wash). The pattern is the background too: under the faded lines
-    // goes the inside of one square, blown up over the screen (the canvas left see-through showed
-    // the site's menu background, pale circles).
+    // there's no grid (a grey wash). The pattern scaled down shrank its 1 px lines: they came out in
+    // uneven clumps (aliasing, the grid looked pixelated). So the lines are drawn here, 1 px and on
+    // whole pixels, in the pattern's colours (the inside of a square and its edge); the background
+    // goes under them, opaque (a see-through canvas showed the site's menu background).
+    var CRC = CanvasRenderingContext2D.prototype, gridCols = new WeakMap();
+    function gridColors(pat, G) {
+      if (gridCols.has(pat)) return gridCols.get(pat);
+      var c = null;
+      try {
+        var n = Math.round(G), cv = document.createElement("canvas");
+        cv.width = cv.height = n;
+        var x = cv.getContext("2d");
+        x.fillStyle = pat; x.fillRect(0, 0, n, n);
+        var d = x.getImageData(0, 0, n, n).data, h = n >> 1;
+        var rgba = function (i, j) { var o = (j * n + i) * 4; return "rgba(" + d[o] + "," + d[o + 1] + "," + d[o + 2] + "," + (d[o + 3] / 255).toFixed(3) + ")"; };
+        c = { bg: rgba(h, h), line: rgba(h, 0) };
+      } catch (e) {}
+      gridCols.set(pat, c);
+      return c;
+    }
     function gridFill(ctx, fr, w) {
       var e = zoom.applied, m = ctx.getTransform(), W = ctx.canvas.width, H = ctx.canvas.height;
       var G = w - W / m.a;
       if (!(G > 1 && G < 1000)) G = 50;
-      var px = G * m.a * e;
+      var px = G * m.a * e, col = gridColors(ctx.fillStyle, G);
+      if (col && !m.b && !m.c) {
+        // the square's edges on screen: the core's pattern space (u = 0 is an edge) scaled by e
+        // around the centre
+        var A = m.a * e, D = m.d * e, X0 = W / 2 * (1 - e) + e * m.e, Y0 = H / 2 * (1 - e) + e * m.f, k, v;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = col.bg; fr.call(ctx, 0, 0, W, H);
+        if (px >= 2.5) {
+          if (px < 8) ctx.globalAlpha *= (px - 2.5) / 5.5;
+          ctx.strokeStyle = col.line; ctx.lineWidth = 1;
+          CRC.beginPath.call(ctx);
+          for (k = Math.ceil(-X0 / (A * G)); (v = X0 + k * A * G) <= W; k++) { v = Math.round(v) + 0.5; CRC.moveTo.call(ctx, v, 0); CRC.lineTo.call(ctx, v, H); }
+          for (k = Math.ceil(-Y0 / (D * G)); (v = Y0 + k * D * G) <= H; k++) { v = Math.round(v) + 0.5; CRC.moveTo.call(ctx, 0, v); CRC.lineTo.call(ctx, W, v); }
+          CRC.stroke.call(ctx);
+        }
+        ctx.restore();
+        return;
+      }
       ctx.save();
       if (px < 8) {
         var k = 2 * (W + H) / G;
