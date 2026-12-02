@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -1120,18 +1120,23 @@
       return best;
     }
     function okScale(v) { return v > 0.001 && v < 100; }
-    // In the frame it draws, the block's current camera is exactly the camera the world is drawn
-    // at (measured: 0 off). A block that isn't, 3 frames running, isn't the core's view (any more):
-    // our zoom written there did nothing. Dropped; the next frame looks for it again.
-    var badCam = 0;
+    // A block that isn't the core's view (any more), where our zoom written did nothing: its camera
+    // far from the one the world is drawn at (3 frames running), or frozen while that one moves
+    // (60 frames). Close isn't enough to say it is: with two cells the drawn camera is a unit or two
+    // off the block's, and right after a spawn 1600 (an exact match dropped it every few frames).
+    var badCam = 0, frozen = 0, lastBlk = null, lastDrawn = null;
     function zoomCheck(x, y) {
       var F = zoomAddr && f64();
       if (!F) return;
-      var a = zoomAddr[1], d = Math.min(Math.abs(F[a + 1] - x) + Math.abs(F[a + 2] - y), Math.abs(F[a + 1] + x) + Math.abs(F[a + 2] + y));
-      if (d < 1) { badCam = 0; return; }
-      if (++badCam < 3) return;
-      badCam = 0;
-      log("zoom: the block at " + zoomAddr[0] * 8 + " isn't the core's view (camera " + Math.round(d) + " off)");
+      var a = zoomAddr[1], bx = F[a + 1], by = F[a + 2];
+      var d = Math.min(Math.abs(bx - x) + Math.abs(by - y), Math.abs(bx + x) + Math.abs(by + y));
+      badCam = d > 3000 ? badCam + 1 : 0;
+      var moved = lastDrawn && Math.abs(lastDrawn[0] - x) + Math.abs(lastDrawn[1] - y) > 0.5;
+      if (moved) frozen = lastBlk && lastBlk[0] === bx && lastBlk[1] === by ? frozen + 1 : 0;
+      lastBlk = [bx, by]; lastDrawn = [x, y];
+      if (badCam < 3 && frozen < 60) return;
+      log("zoom: the block at " + zoomAddr[0] * 8 + " isn't the core's view (camera " + Math.round(d) + " off, frozen " + frozen + ")");
+      badCam = frozen = 0;
       zoomAddr = null; zoom.scanAt = 0;
     }
     function zoomStart() {
@@ -1163,49 +1168,14 @@
     // translate(-its phase), fillRect with a 50-unit pattern over the screen plus one square), so
     // it kept the core's own scale. With our zoom: the same, scaled by it around the screen's
     // centre (where the camera is), over the whole screen. Squares under 8 px fade, under 2.5 px
-    // there's no grid (a grey wash). The pattern scaled down shrank its 1 px lines: they came out in
-    // uneven clumps (aliasing, the grid looked pixelated). So the lines are drawn here, 1 px and on
-    // whole pixels, in the pattern's colours (the inside of a square and its edge); the background
-    // goes under them, opaque (a see-through canvas showed the site's menu background).
-    var CRC = CanvasRenderingContext2D.prototype, gridCols = new WeakMap();
-    function gridColors(pat, G) {
-      if (gridCols.has(pat)) return gridCols.get(pat);
-      var c = null;
-      try {
-        var n = Math.round(G), cv = document.createElement("canvas");
-        cv.width = cv.height = n;
-        var x = cv.getContext("2d");
-        x.fillStyle = pat; x.fillRect(0, 0, n, n);
-        var d = x.getImageData(0, 0, n, n).data, h = n >> 1;
-        var rgba = function (i, j) { var o = (j * n + i) * 4; return "rgba(" + d[o] + "," + d[o + 1] + "," + d[o + 2] + "," + (d[o + 3] / 255).toFixed(3) + ")"; };
-        c = { bg: rgba(h, h), line: rgba(h, 0) };
-      } catch (e) {}
-      gridCols.set(pat, c);
-      return c;
-    }
+    // there's no grid (a grey wash). The pattern is the background too: under the faded lines goes
+    // the inside of one square, blown up over the screen (a see-through canvas showed the site's
+    // menu background, pale circles). With the grid off (Settings): only that background.
     function gridFill(ctx, fr, w) {
-      var e = zoom.applied, m = ctx.getTransform(), W = ctx.canvas.width, H = ctx.canvas.height;
+      var e = zoomSet ? zoom.applied : 1, m = ctx.getTransform(), W = ctx.canvas.width, H = ctx.canvas.height;
       var G = w - W / m.a;
       if (!(G > 1 && G < 1000)) G = 50;
-      var px = G * m.a * e, col = gridColors(ctx.fillStyle, G);
-      if (col && !m.b && !m.c) {
-        // the square's edges on screen: the core's pattern space (u = 0 is an edge) scaled by e
-        // around the centre
-        var A = m.a * e, D = m.d * e, X0 = W / 2 * (1 - e) + e * m.e, Y0 = H / 2 * (1 - e) + e * m.f, k, v;
-        ctx.save();
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.fillStyle = col.bg; fr.call(ctx, 0, 0, W, H);
-        if (px >= 2.5) {
-          if (px < 8) ctx.globalAlpha *= (px - 2.5) / 5.5;
-          ctx.strokeStyle = col.line; ctx.lineWidth = 1;
-          CRC.beginPath.call(ctx);
-          for (k = Math.ceil(-X0 / (A * G)); (v = X0 + k * A * G) <= W; k++) { v = Math.round(v) + 0.5; CRC.moveTo.call(ctx, v, 0); CRC.lineTo.call(ctx, v, H); }
-          for (k = Math.ceil(-Y0 / (D * G)); (v = Y0 + k * D * G) <= H; k++) { v = Math.round(v) + 0.5; CRC.moveTo.call(ctx, 0, v); CRC.lineTo.call(ctx, W, v); }
-          CRC.stroke.call(ctx);
-        }
-        ctx.restore();
-        return;
-      }
+      var px = settings.grid ? G * m.a * e : 0;
       ctx.save();
       if (px < 8) {
         var k = 2 * (W + H) / G;
@@ -1243,7 +1213,7 @@
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
       var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect;
       ctx.fillRect = function (x, y, w) {
-        if (zoomSet && ctx === mainCtx && ctx.fillStyle instanceof CanvasPattern) return gridFill(ctx, fr, w);
+        if ((zoomSet || !settings.grid) && ctx === mainCtx && ctx.fillStyle instanceof CanvasPattern) return gridFill(ctx, fr, w);
         return fr.apply(ctx, arguments);
       };
       var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
@@ -1438,7 +1408,8 @@
       });
       h += "</div>";
       h += '<div class="mp-row"><label><input type="checkbox" data-set="zoom"' + (settings.zoom ? " checked" : "") + "> Unlimited zoom</label>" +
-        '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label></div>";
+        '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label>" +
+        '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
       h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). Parties only."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
         '<span class="mp-small">' + (!settings.fullmap ? "parties only" : state.mode !== ":party" ? "only in a party" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators") + "</span></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
