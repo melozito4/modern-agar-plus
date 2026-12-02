@@ -800,13 +800,21 @@
     // Found by the camera (both copies hold about the same, close to where the core drew last frame)
     // and the scale (close to the one it drew with: it changes every frame while zooming or growing).
     function near(a, b) { return Math.abs(a - b) < 150; }
+    function camDist(a, b, cam) { return Math.min(Math.abs(a - cam[0]) + Math.abs(b - cam[1]), Math.abs(a + cam[0]) + Math.abs(b + cam[1])); }
+    // still the core's view: its camera is where the core last drew (a table of small numbers
+    // matched once, with the camera near the map's centre)
+    function zoomAddrOk(F) {
+      var a = zoomAddr;
+      return okScale(F[a[0]]) && okScale(F[a[1]]) && near(F[a[0] + 1], F[a[1] + 1]) && (!zoom.cam || camDist(F[a[1] + 1], F[a[1] + 2], zoom.cam) < 400);
+    }
     function findZoomAddr(F, sv, cam) {
       var best = null, bestD = Infinity;
       for (var i = 3; i < F.length - 2; i++) {
         var a = F[i - 2];
         if (!(F[i] > sv * 0.7 && F[i] < sv * 1.4) || !near(a, F[i + 1]) || !near(F[i - 1], F[i + 2]) || !a) continue;
-        var b = F[i - 1], d = Math.min(Math.abs(a - cam[0]) + Math.abs(b - cam[1]), Math.abs(a + cam[0]) + Math.abs(b + cam[1]));
-        if (d > 600 || !(F[i - 3] > sv * 0.5 && F[i - 3] < sv * 2)) continue;
+        var b = F[i - 1], d = camDist(a, b, cam);
+        // not near the map's centre: there the camera matches tables of small numbers
+        if (d > 600 || Math.abs(a) + Math.abs(b) < 50 || !(F[i - 3] > sv * 0.5 && F[i - 3] < sv * 2)) continue;
         if (d < bestD) { bestD = d; best = [i - 3, i]; }
       }
       return best;
@@ -817,7 +825,7 @@
       var F = f64();
       if (!F) return;
       zoomStep();
-      if (zoomAddr && !(okScale(F[zoomAddr[0]]) && okScale(F[zoomAddr[1]]) && near(F[zoomAddr[0] + 1], F[zoomAddr[1] + 1]))) zoomAddr = null;
+      if (zoomAddr && !zoomAddrOk(F)) zoomAddr = null;
       // found ahead of time (while playing), so the wheel's hand-over doesn't wait for it
       if (!zoomAddr && settings.zoom) { zoomAddr = scan(F); if (zoomAddr) log("zoom: the core's scale at", zoomAddr[0] * 8); }
       if (!zoomAddr) return;
