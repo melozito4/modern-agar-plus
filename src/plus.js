@@ -869,9 +869,14 @@
         if (!sp || sp.cal) return;
         var tile = tileRect(R, sp.k), ps = pts.filter(function (p) { return p.x >= tile[0] - 400 && p.x <= tile[2] + 400 && p.y >= tile[1] - 400 && p.y <= tile[3] + 400; });
         if (!ps.length) return;
+        // the places' box (and the biggest reach): most of a spectator's cells are far from all of
+        // them, one comparison each (every cell against every place was ~300 ms a second)
+        var bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity, j;
+        for (j = 0; j < ps.length; j++) { var q = ps[j], m = 60 + q.r; bx0 = Math.min(bx0, q.x - m); bx1 = Math.max(bx1, q.x + m); by0 = Math.min(by0, q.y - m); by1 = Math.max(by1, q.y + m); }
         var near = [];
         for (var id in sp.w.cells) {
           var c = sp.w.cells[id];
+          if (c.x + c.size < bx0 || c.x - c.size > bx1 || c.y + c.size < by0 || c.y - c.size > by1) continue;
           for (var i = 0; i < ps.length; i++) {
             var d = 60 + c.size + ps[i].r;
             if (Math.abs(c.x - ps[i].x) <= d && Math.abs(c.y - ps[i].y) <= d) { near.push(+id); break; }
@@ -880,7 +885,18 @@
         if (near.length) push(sp, near, null, true);
       });
     }
+    // the box of what was just eaten (made again when the list changes): a spectator cell outside it
+    // isn't one of them (it was looked for in the whole list, for every cell of every sweep)
+    var eatenBox = null, eatenBoxN = -1, eatenBoxAt = -1;
     function justEaten(x, y, size, now) {
+      if (!eaten.length) return false;
+      if (eatenBoxN !== eaten.length || eatenBoxAt !== eaten[0].at) {
+        var b = [Infinity, Infinity, -Infinity, -Infinity];
+        for (var k = 0; k < eaten.length; k++) { var q = eaten[k], m = 40 + q.size * 0.6; b[0] = Math.min(b[0], q.x - m); b[1] = Math.min(b[1], q.y - m); b[2] = Math.max(b[2], q.x + m); b[3] = Math.max(b[3], q.y + m); }
+        eatenBox = b; eatenBoxN = eaten.length; eatenBoxAt = eaten[0].at;
+      }
+      var r = 40 + size * 0.5;
+      if (x + r < eatenBox[0] || x - r > eatenBox[2] || y + r < eatenBox[1] || y - r > eatenBox[3]) return false;
       for (var i = eaten.length - 1; i >= 0; i--) {
         var e = eaten[i];
         if (now - e.at > 600) break;
@@ -969,7 +985,86 @@
       pendRec.clear(); pendGone.clear();
       s._toCore(w.out());
     }
-    (P.beforeFrame = P.beforeFrame || []).push(flush);
+    // Spectator cells that aren't food are candidates (sp.shown); which of them the core gets is
+    // decided once a frame (verify): not one our connections have now (their update can come after
+    // the spectator's, between its updates), nor one another spectator already shows (public
+    // servers' frames are a few units apart, both take a cell on their tiles' border). Two copies
+    // pushed into each other in the core: dented cells, sizes that can't be read.
+    // Small on screen (zoomed out), they aren't the core's at all: drawn by us under its cells
+    // (drawBig), round, at their real size. The core makes every cell a jelly polygon of ~100 points
+    // whatever its size on screen: the full map's ~170 big cells were 17k of a frame's 21k lineTo
+    // and most of its 17 ms (4k and 5 ms without them), and the jelly is what squashed them.
+    var big = new Map(), vGrid = new Map(), lastVerify = 0, SMALL_IN = 22, SMALL_OUT = 28;
+    function cand(sp, sid, c, sweep) {
+      var e = big.get(sid);
+      if (!e) { big.set(sid, { c: c, sp: sp, on: false }); sp.shown[sid] = 1; return; } // in at the next verify
+      e.c = c;
+      if (e.on && !sweep) show(sid, c, false);
+    }
+    function uncand(sp, sid) {
+      var e = big.get(sid);
+      if (e) { big.delete(sid); if (e.on) hide(sid); }
+      delete sp.shown[sid];
+    }
+    function verify() {
+      if (!big.size) return;
+      var now = performance.now();
+      if (now - lastVerify < 8) return; // a few ms late is nothing (and ~250 cells a pass)
+      lastVerify = now;
+      var g = gridOfOwn(), party = !!(sock && sock.isParty()), zs = zoom.s > 0 ? zoom.s : 1;
+      vGrid.clear();
+      big.forEach(function (e, sid) {
+        var c = e.c, dup = mainSees(g, party, c.x, c.y, c.size);
+        var gx = Math.floor(c.x / GRID), gy = Math.floor(c.y / GRID);
+        if (!dup) {
+          var tol = 16 + c.size * 0.08, ds = Math.max(4, c.size * 0.1);
+          for (var a = gx - 1; a <= gx + 1 && !dup; a++) for (var b = gy - 1; b <= gy + 1 && !dup; b++) {
+            var l = vGrid.get(a * 100000 + b); if (!l) continue;
+            for (var i = 0; i < l.length; i++) {
+              var o = l[i];
+              if (o.sp !== e.sp && Math.abs(o.c.x - c.x) <= tol && Math.abs(o.c.y - c.y) <= tol && Math.abs(o.c.size - c.size) <= ds) { dup = true; break; }
+            }
+          }
+        }
+        if (dup) { e.lay = false; if (e.on) { e.on = false; hide(sid); } return; }
+        var px = c.size * 2 * zs;
+        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) { e.lay = true; if (e.on) { e.on = false; hide(sid); } }
+        else { e.lay = false; if (!e.on) { e.on = true; show(sid, c, true); } }
+        var k = gx * 100000 + gy, L = vGrid.get(k);
+        if (L) L.push(e); else vGrid.set(k, [e]);
+      });
+    }
+    (P.beforeFrame = P.beforeFrame || []).push(function () { verify(); flush(); });
+    // where a cell is now: between its last two updates (the core moves its cells smoothly; a
+    // spectator's come 25 times a second)
+    var bigArr = [];
+    function drawBig(ctx) {
+      if (!CRC2 || !big.size) return;
+      bigArr.length = 0;
+      big.forEach(function (e) { if (e.lay) bigArr.push(e); });
+      if (!bigArr.length) return;
+      bigArr.sort(function (a, b) { return a.c.size - b.c.size; });
+      var now = performance.now(), zs = zoom.s > 0 ? zoom.s : 1, TAU = Math.PI * 2;
+      CRC2.save.call(ctx);
+      for (var i = 0; i < bigArr.length; i++) {
+        var e = bigArr[i], c = e.c, sp = e.sp, x = c.x, y = c.y, r = c.size;
+        if (c.px !== undefined && c.t === sp.w.tick && sp.at && Math.abs(c.x - c.px) + Math.abs(c.y - c.py) < 400) {
+          var k = Math.min(1, (now - sp.at) / (sp.dt || 40));
+          x = c.px + (c.x - c.px) * k; y = c.py + (c.y - c.py) * k;
+        }
+        if (e.rgb !== c.rgb) {
+          e.rgb = c.rgb;
+          var q = c.rgb || [136, 136, 136];
+          e.col = "rgb(" + q[0] + "," + q[1] + "," + q[2] + ")";
+          e.dark = "rgb(" + (q[0] * 0.8 | 0) + "," + (q[1] * 0.8 | 0) + "," + (q[2] * 0.8 | 0) + ")";
+        }
+        var edge = Math.max(r * ((c.flags & 1) ? 0.12 : 0.06), 1 / zs); // the darker border (a virus' thicker)
+        ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
+        if (r * zs > 2) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, Math.max(0, r - edge), 0, TAU); CRC2.fill.call(ctx); }
+      }
+      CRC2.restore.call(ctx);
+    }
+    P.underCells.push(drawBig);
     // what a batch of one spectator's cells is checked against (worked out once, not per cell)
     function batchCtx(sp) {
       if (!sock || sock.readyState !== 1 || state.socket !== sock) return null;
@@ -981,13 +1076,12 @@
       var sid = sp.sids[id];
       if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
       if (isFood(c)) { // the food layer's (the whole tile: it costs nothing off screen)
-        if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; }
+        if (sp.shown[sid]) uncand(sp, sid);
         if (inRect(X.tile, c.x, c.y) && !seenByUs(X, c)) layerSet(sid, c); else layerDel(sid);
         return;
       }
-      var want = inRect(X.tile, c.x, c.y) && inView(X.v, c) && !seenByUs(X, c);
-      if (want) { if (sweep && sp.shown[sid]) return; show(sid, c, !sp.shown[sid]); sp.shown[sid] = 1; }
-      else if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; }
+      if (inRect(X.tile, c.x, c.y) && inView(X.v, c) && !seenByUs(X, c)) cand(sp, sid, c, sweep);
+      else if (sp.shown[sid]) uncand(sp, sid);
     }
     // what spectator sp hands the core for these of its cells (ids), and the ones it lost (gone)
     function push(sp, ids, gone, sweep) {
@@ -995,19 +1089,21 @@
       var i, id, sid, cells = sp.w.cells;
       if (gone) for (i = 0; i < gone.length; i++) {
         id = gone[i]; sid = sp.sids[id];
-        if (sid !== undefined) { if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; } delete sp.held[sid]; layerDel(sid); }
+        if (sid !== undefined) { if (sp.shown[sid]) uncand(sp, sid); delete sp.held[sid]; layerDel(sid); }
         delete sp.sids[id];
       }
       for (i = 0; i < ids.length; i++) { var c = cells[ids[i]]; if (c) check(sp, ids[i], c, X, sweep); }
     }
     // every cell of a spectator again (no arrays built: 18 of ~1000 ids every 50 ms before)
-    function sweep(sp) {
+    // (food only every 10th time: ~800 of a spectator's ~1000 cells, and nothing about it changes
+    // but where our views are; what comes and goes is in the updates)
+    function sweep(sp, food) {
       var X = batchCtx(sp); if (!X) return;
       var cells = sp.w.cells;
-      for (var id in cells) check(sp, id, cells[id], X, true);
+      for (var id in cells) { var c = cells[id]; if (food || !isFood(c)) check(sp, id, c, X, true); }
     }
     function removeAll(sp) {
-      for (var sid in sp.shown) hide(+sid);
+      for (var sid in sp.shown) uncand(sp, +sid);
       for (var id in sp.sids) layerDel(sp.sids[id]);
       sp.shown = {}; sp.held = {};
     }
@@ -1016,7 +1112,7 @@
       var out = [];
       specs.forEach(function (sp) {
         if (!sp) return;
-        for (var id in sp.sids) { var sid = sp.sids[id]; if (sp.shown[sid] && sp.w.cells[id]) out.push({ id: sid, src: "spectator " + (sp.k + 1), c: sp.w.cells[id] }); }
+        for (var id in sp.sids) { var sid = sp.sids[id], e = big.get(sid); if (e && e.on && sp.w.cells[id]) out.push({ id: sid, src: "spectator " + (sp.k + 1), c: sp.w.cells[id] }); }
       });
       return out;
     }
@@ -1094,6 +1190,9 @@
           if (b[0] === 17 && b.length >= 9) { var cv = new DataView(b.buffer, b.byteOffset); sp.cam = [cv.getFloat32(1, true), cv.getFloat32(5, true)]; }
           w.apply(b);
           if (b[0] === 16) {
+            var tn = performance.now(); // (its updates' pace: drawBig moves its cells between them)
+            if (sp.at) { var gap = Math.min(200, tn - sp.at); sp.dt = sp.dt ? sp.dt * 0.8 + gap * 0.2 : gap; }
+            sp.at = tn;
             var up = cellUpdates(b);
             push(sp, up.cells.map(function (c) { return c.id; }), up.gone);
           }
@@ -1115,9 +1214,11 @@
       for (var k = 0; k < COLS * ROWS; k++) (function (k) { setTimeout(function () { open(k, s); }, k * 150); })(k);
       // cells that don't move (food) aren't in updates: every 50 ms each spectator checks all of its
       // cells again (our views and the screen move over them)
+      var n = 0;
       sweepTimer = setInterval(function () {
-        specs.forEach(function (sp) { if (sp && !sp.cal) sweep(sp); });
-        flush(); // frames not running (hidden tab): still goes
+        var food = ++n % 10 === 0;
+        specs.forEach(function (sp) { if (sp && !sp.cal) sweep(sp, food); });
+        verify(); flush(); // frames not running (hidden tab): still goes
       }, 50);
     }
     function stop() {
@@ -1130,7 +1231,7 @@
         sp.ws.onclose = sp.ws.onmessage = null;
         try { sp.ws.close(); } catch (e) {}
       });
-      flush();
+      flush(); big.clear();
       layer.clear(); layerPaths = layerRects = null; layerDirty = false;
       sock = null; border = null;
     }
@@ -1142,9 +1243,10 @@
       if (sock !== want || border !== want.coreBorder) start(want);
     }, 500);
     // the core was cleared: what the spectators showed is gone
-    function onCoreReset() { pendRec.clear(); pendGone.clear(); specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
+    function onCoreReset() { pendRec.clear(); pendGone.clear(); big.clear(); specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
     return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS, shownList: shownList, foodCount: function () { return layer.size; },
+      candidates: function () { var n = 0, on = 0, lay = 0; big.forEach(function (e) { n++; if (e.on) on++; if (e.lay) lay++; }); return { candidates: n, core: on, drawnByUs: lay, hiddenCopies: n - on - lay }; },
       pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
       framedWorlds: function () { return specs.filter(function (sp) { return sp && !sp.cal; }).map(function (sp) { return sp.w; }); },
       count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
@@ -1484,16 +1586,26 @@
       ctx.__maplus = true;
       if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; }
       var sv = ctx.save, rs = ctx.restore, bp = ctx.beginPath, mt = ctx.moveTo, lt = ctx.lineTo, ar = ctx.arc, fl = ctx.fill, st = ctx.stroke;
-      var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect;
+      var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect, di = ctx.drawImage;
       ctx.fillRect = function (x, y, w) {
         if ((zoomSet || !settings.grid) && ctx === mainCtx && ctx.fillStyle instanceof CanvasPattern) return gridFill(ctx, fr, w);
         return fr.apply(ctx, arguments);
       };
       // (the last translate as two numbers: an array per call was garbage for every cell drawn)
-      var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
+      var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1, worldDepth = -1;
+      // Skins of cells only a few pixels wide on screen aren't drawn: nothing of them can be seen
+      // there, and each is a clip and an image scaled down (the full map zoomed out: hundreds a
+      // frame, ~3-5 ms of the core's frame). Only the world's (the HUD's images are left alone).
+      if (di) ctx.drawImage = function (img, a, b, w) {
+        if (worldDepth >= 0 && ctx === mainCtx) {
+          var n = arguments.length, dw = n >= 9 ? arguments[7] : n >= 5 ? w : -1;
+          if (dw >= 0 && dw * zoom.s < 10) return;
+        }
+        return di.apply(ctx, arguments);
+      };
       ctx.translate = function (x, y) {
         var world = afterScale;
-        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; if (ctx === mainCtx) zoomCheck(-x, -y); }
+        if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; worldDepth = depth; if (ctx === mainCtx) zoomCheck(-x, -y); }
         hasTr = true; trX = x; trY = y;
         var res = tr.call(ctx, x, y);
         // the world's camera is set, nothing of it drawn yet: what goes under every cell (the full
@@ -1515,6 +1627,7 @@
         var r = rs.call(ctx);
         depth--;
         if (ringDepth >= 0 && depth < ringDepth) ringDepth = -1;
+        if (worldDepth >= 0 && depth < worldDepth) worldDepth = -1;
         return r;
       };
       // The pink ring's hooks (every path point of every cell goes through moveTo / lineTo / arc)
