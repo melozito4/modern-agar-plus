@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, fmFood: false, grid: true,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -901,11 +901,56 @@
       return { x: cam[0], y: cam[1], hw: cv.width / 2 / s * VIEW_MARGIN, hh: cv.height / 2 / s * VIEW_MARGIN, s: s };
     }
     function inView(v, c) { return !v || (Math.abs(c.x - v.x) <= v.hw + c.size && Math.abs(c.y - v.y) <= v.hh + c.size); }
-    // Food the spectators see, too small to make out at this zoom (radius under FOOD_PX screen
-    // pixels): not to the core. Zoomed out over the whole map it was most of what the core drew
-    // (thousands of 1 px dots each frame). Our own connections' food is left alone.
-    var FOOD_PX = 1.6;
-    function tinyFood(v, c) { return !!(v && !settings.fmFood && c.size <= 25 && !(c.flags & 0x21) && !c.pid && c.size * v.s < FOOD_PX); }
+    // Food layer. The core draws each pellet on its own (save, beginPath, arc, closePath, fill,
+    // restore: measured), and zoomed out over the whole map the spectators' pellets were most of
+    // what it drew, thousands a frame. They don't go to the core any more: we draw them, right after
+    // the core sets the world's camera (before any cell, so they're under everything), one fill()
+    // per colour from Path2Ds made when the set changes (food doesn't move). Colours are rounded to
+    // 16 steps a channel (~100 colours instead of ~1500), not something the eye tells apart on a
+    // pellet. Under ~1.5 px they're squares of the same area (cheaper than circles).
+    var layer = new Map(), layerDirty = false, layerPaths = null, layerRects = null, builtAt = 0;
+    var CRC2 = window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype;
+    function isFood(c) { return c.size <= 25 && !(c.flags & 0x21) && !c.pid && !(c.name && c.name.length); }
+    function foodColor(c) {
+      var r = c.rgb, q = function (v) { v = Math.min(255, Math.round(v / 17) * 17); return (v < 16 ? "0" : "") + v.toString(16); };
+      return r ? "#" + q(r[0]) + q(r[1]) + q(r[2]) : "#888888";
+    }
+    function layerSet(sid, c) { if (layer.get(sid) !== c) { layer.set(sid, c); layerDirty = true; } }
+    function layerDel(sid) { if (layer.delete(sid)) layerDirty = true; }
+    function buildLayer() {
+      var groups = new Map();
+      layer.forEach(function (c) {
+        var k = c._fc || (c._fc = foodColor(c)), g = groups.get(k);
+        if (!g) groups.set(k, g = []);
+        g.push(c);
+      });
+      var out = [];
+      groups.forEach(function (list, col) {
+        var p = new Path2D();
+        for (var i = 0; i < list.length; i++) { var c = list[i]; p.moveTo(c.x + c.size, c.y); p.arc(c.x, c.y, c.size, 0, 6.283185307179586); }
+        out.push({ col: col, p: p, list: list });
+      });
+      layerPaths = out; layerRects = null; layerDirty = false; builtAt = performance.now();
+    }
+    function rectPaths() {
+      if (layerRects) return layerRects;
+      layerRects = layerPaths.map(function (g) {
+        var p = new Path2D();
+        for (var i = 0; i < g.list.length; i++) { var c = g.list[i], h = c.size * 0.886; p.rect(c.x - h, c.y - h, 2 * h, 2 * h); }
+        return { col: g.col, p: p };
+      });
+      return layerRects;
+    }
+    function drawFood(ctx) {
+      if (!CRC2 || (!layer.size && !layerPaths)) return;
+      if (layerDirty && (!layerPaths || performance.now() - builtAt > 33)) buildLayer();
+      if (!layerPaths || !layerPaths.length) return;
+      var list = zoom.s * 15 < 1.5 ? rectPaths() : layerPaths;
+      CRC2.save.call(ctx);
+      for (var i = 0; i < list.length; i++) { ctx.fillStyle = list[i].col; CRC2.fill.call(ctx, list[i].p); }
+      CRC2.restore.call(ctx);
+    }
+    (P.underCells = P.underCells || []).push(drawFood);
     // What goes to the core is gathered and sent as one cell update per frame (P.beforeFrame), right
     // before the core draws: each spectator's update (18 x 25 a second) and each sweep (18 x 20)
     // was a message of its own the core decrypted and parsed. Shown on screen it's the same: the
@@ -935,7 +980,12 @@
     function check(sp, id, c, X, sweep) {
       var sid = sp.sids[id];
       if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
-      var want = inRect(X.tile, c.x, c.y) && inView(X.v, c) && !tinyFood(X.v, c) && !seenByUs(X, c);
+      if (isFood(c)) { // the food layer's (the whole tile: it costs nothing off screen)
+        if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; }
+        if (inRect(X.tile, c.x, c.y) && !seenByUs(X, c)) layerSet(sid, c); else layerDel(sid);
+        return;
+      }
+      var want = inRect(X.tile, c.x, c.y) && inView(X.v, c) && !seenByUs(X, c);
       if (want) { if (sweep && sp.shown[sid]) return; show(sid, c, !sp.shown[sid]); sp.shown[sid] = 1; }
       else if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; }
     }
@@ -945,7 +995,7 @@
       var i, id, sid, cells = sp.w.cells;
       if (gone) for (i = 0; i < gone.length; i++) {
         id = gone[i]; sid = sp.sids[id];
-        if (sid !== undefined) { if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; } delete sp.held[sid]; }
+        if (sid !== undefined) { if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; } delete sp.held[sid]; layerDel(sid); }
         delete sp.sids[id];
       }
       for (i = 0; i < ids.length; i++) { var c = cells[ids[i]]; if (c) check(sp, ids[i], c, X, sweep); }
@@ -958,7 +1008,17 @@
     }
     function removeAll(sp) {
       for (var sid in sp.shown) hide(+sid);
+      for (var id in sp.sids) layerDel(sp.sids[id]);
       sp.shown = {}; sp.held = {};
+    }
+    // every cell the spectators show the core now (debugging): [{ id, src, c }]
+    function shownList() {
+      var out = [];
+      specs.forEach(function (sp) {
+        if (!sp) return;
+        for (var id in sp.sids) { var sid = sp.sids[id]; if (sp.shown[sid] && sp.w.cells[id]) out.push({ id: sid, src: "spectator " + (sp.k + 1), c: sp.w.cells[id] }); }
+      });
+      return out;
     }
     function send(sp, u8) {
       if (!sp.ws || sp.ws.readyState !== 1) return;
@@ -1071,6 +1131,7 @@
         try { sp.ws.close(); } catch (e) {}
       });
       flush();
+      layer.clear(); layerPaths = layerRects = null; layerDirty = false;
       sock = null; border = null;
     }
     // on in a party once cell 1 has its frame; again when that frame changes (a new cell-1
@@ -1083,7 +1144,7 @@
     // the core was cleared: what the spectators showed is gone
     function onCoreReset() { pendRec.clear(); pendGone.clear(); specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
-    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS,
+    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS, shownList: shownList, foodCount: function () { return layer.size; },
       pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
       framedWorlds: function () { return specs.filter(function (sp) { return sp && !sp.cal; }).map(function (sp) { return sp.w; }); },
       count: function () { return specs.filter(function (sp) { return sp && sp.ws.readyState === 1; }).length; },
@@ -1092,6 +1153,41 @@
         return specs.map(function (sp) { return sp && { k: sp.k, cam: sp.cam, tile: R && tileRect(R, sp.k), cells: Object.keys(sp.w.cells).length, shown: Object.keys(sp.shown).length }; });
       } };
   })();
+
+  // Debugging dented cells (the core squashes a cell's outline where another cell it has lies on
+  // it): MAPlus.overlaps(10) watches for 10 s and lists, once each, pairs of big cells the core has
+  // under different ids that sit on top of each other, with where each came from.
+  P.overlaps = function (sec) {
+    var dec = typeof TextDecoder !== "undefined" ? new TextDecoder() : null, found = {}, rows = [], t0 = Date.now();
+    function nm(c) { try { return c.name && c.name.length && dec ? dec.decode(c.name) : ""; } catch (e) { return ""; } }
+    var timer = setInterval(function () {
+      var s = state.socket;
+      if (!s || Date.now() - t0 > (sec || 10) * 1000) {
+        clearInterval(timer);
+        if (rows.length) console.table(rows); else console.log("[maplus] overlaps: none found");
+        return;
+      }
+      var all = [];
+      s.boxes.forEach(function (b) {
+        if (!b) return;
+        var own = b.own();
+        for (var id in b.world.cells) if (s.coreCells[id]) all.push({ id: +id, src: "cell " + (b.idx + 1) + (own.indexOf(+id) >= 0 ? " (ours)" : ""), c: b.world.cells[id] });
+      });
+      fullmap.shownList().forEach(function (e) { all.push(e); });
+      var big = all.filter(function (e) { return e.c.size >= 40; });
+      for (var i = 0; i < big.length; i++) for (var j = i + 1; j < big.length; j++) {
+        var A = big[i], B = big[j];
+        if (A.id === B.id) continue;
+        var d = Math.hypot(A.c.x - B.c.x, A.c.y - B.c.y), lo = Math.min(A.c.size, B.c.size), hi = Math.max(A.c.size, B.c.size);
+        if (d > hi + lo * 0.4 || d < hi - lo) continue; // not cutting into each other, or one inside the other (being eaten)
+        var key = Math.min(A.id, B.id) + "-" + Math.max(A.id, B.id);
+        if (found[key]) continue;
+        found[key] = 1;
+        rows.push({ a: A.id, aFrom: A.src, aName: nm(A.c), aSize: A.c.size, b: B.id, bFrom: B.src, bName: nm(B.c), bSize: B.c.size, dist: Math.round(d) });
+      }
+    }, 100);
+    return "watching for " + (sec || 10) + " s…";
+  };
 
   // ---------------------------------------------------------------- server list
   var servers = P.servers = (function () {
@@ -1396,9 +1492,14 @@
       // (the last translate as two numbers: an array per call was garbage for every cell drawn)
       var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
       ctx.translate = function (x, y) {
+        var world = afterScale;
         if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; if (ctx === mainCtx) zoomCheck(-x, -y); }
         hasTr = true; trX = x; trY = y;
-        return tr.call(ctx, x, y);
+        var res = tr.call(ctx, x, y);
+        // the world's camera is set, nothing of it drawn yet: what goes under every cell (the full
+        // map's food layer)
+        if (world && ctx === mainCtx) { var U = P.underCells; if (U) for (var i = 0; i < U.length; i++) { try { U[i](ctx); } catch (e) {} } }
+        return res;
       };
       ctx.scale = function (a, b) {
         if (zoomFrame && ctx === mainCtx) zoomStart();
@@ -1623,8 +1724,7 @@
         '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label>" +
         '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
       h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). On public servers they find their frame first, and a server may drop connections when one IP has many."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
-        '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span>" +
-        '<label title="Off: the spectators\' food is left out while it is about a pixel on screen (zoomed far out). Much faster with the full map."><input type="checkbox" data-set="fmFood"' + (settings.fmFood ? " checked" : "") + "> Tiny far food</label></div>";
+        '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";
