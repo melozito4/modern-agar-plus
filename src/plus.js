@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, fmFood: false, grid: true,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -800,12 +800,14 @@
       return [R[0] + c * w, R[1] + r * h, R[0] + (c + 1) * w, R[1] + (r + 1) * h];
     }
     function inRect(v, x, y) { return x >= v[0] && x < v[2] && y >= v[1] && y < v[3]; }
-    function tickKey() { return sock ? sock.boxes.map(function (b) { return b ? b.world.tick : -1; }).join(",") : ""; }
-    // our connections' cells on a grid (rebuilt when they update), to find one near a point
-    var GRID = 200, ownGrid = null, ownGridKey = "";
+    // our connections' cells on a grid (rebuilt when they update), to find one near a point. Asked
+    // for once per batch of cells (it was once per cell: a string built each time, ~20k a sweep)
+    var GRID = 200, ownGrid = null, ownT0 = -2, ownT1 = -2, ownB0 = null, ownB1 = null;
     function gridOfOwn() {
-      var key = tickKey();
-      if (ownGrid && key === ownGridKey) return ownGrid;
+      var b0 = sock ? sock.boxes[0] : null, b1 = sock ? sock.boxes[1] : null;
+      var t0 = b0 ? b0.world.tick : -1, t1 = b1 ? b1.world.tick : -1;
+      if (ownGrid && t0 === ownT0 && t1 === ownT1 && b0 === ownB0 && b1 === ownB1) return ownGrid;
+      ownT0 = t0; ownT1 = t1; ownB0 = b0; ownB1 = b1;
       var g = new Map();
       if (sock) sock.boxes.forEach(function (b) {
         if (!b) return;
@@ -815,7 +817,7 @@
           l.push(c);
         }
       });
-      ownGrid = g; ownGridKey = key;
+      ownGrid = g;
       return g;
     }
     // Does one of our connections have this cell? Only a cell close by of the same size counts (a
@@ -823,9 +825,9 @@
     // everything inside the rectangle our cells take up (Late2016agar's, for public servers' frames
     // a few units off) left its corners empty: the server sends a connection less than that
     // rectangle, and food around our cell came and went as it moved.
-    function mainSees(x, y, size) {
-      var g = gridOfOwn(), tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID), i;
-      if (size <= 25) { tol = sock && sock.isParty() ? 3 : 15; ds = 3; n = 1; } // food: where it is (public servers' frames: a few units off)
+    function mainSees(g, party, x, y, size) {
+      var tol = 40 + size * 0.5, ds = Math.max(3, size * 0.15), n = Math.ceil(tol / GRID), i;
+      if (size <= 25) { tol = party ? 3 : 15; ds = 3; n = 1; } // food: where it is (public servers' frames: a few units off)
       var gx = Math.floor(x / GRID), gy = Math.floor(y / GRID);
       for (var a = gx - n; a <= gx + n; a++) for (var b = gy - n; b <= gy + n; b++) {
         var l = g.get(a * 100000 + b); if (!l) continue;
@@ -886,45 +888,77 @@
       }
       return false;
     }
-    function seenByUs(sp, sid, c, now) { return mainSees(c.x, c.y, c.size) || justEaten(c.x, c.y, c.size, now); }
+    function seenByUs(X, c) { return mainSees(X.g, X.party, c.x, c.y, c.size) || justEaten(c.x, c.y, c.size, X.now); }
     // a cell record for the core: full the first time (with its player id: its skin), position and size after
     function record(w, sid, c, full) { P.cellRecord(w, sid, c, full); }
-    // the core's view (the last frame drawn) and half a screen around it
-    function inCoreView(x, y, size) {
+    // The core's view (the last frame drawn) and a quarter screen around it. The core draws every
+    // cell it has, on screen or not: half a screen each side (as before) was 4x the screen's cells.
+    // The sweep (50 ms) brings in what the view moves over well before it's on screen.
+    var VIEW_MARGIN = 1.5;
+    function coreView() {
       var cv = zoom.canvas, cam = zoom.cam, s = zoom.s;
-      if (!cv || !cam || !(s > 0) || performance.now() - (zoom.at || 0) > 1000) return true;
-      var hw = cv.width / s, hh = cv.height / s; // half the view, plus half a screen each side
-      return Math.abs(x - cam[0]) <= hw + size && Math.abs(y - cam[1]) <= hh + size;
+      if (!cv || !cam || !(s > 0) || performance.now() - (zoom.at || 0) > 1000) return null;
+      return { x: cam[0], y: cam[1], hw: cv.width / 2 / s * VIEW_MARGIN, hh: cv.height / 2 / s * VIEW_MARGIN, s: s };
     }
-    // what spectator sp hands the core for these of its cells (ids), and the ones it lost (gone);
+    function inView(v, c) { return !v || (Math.abs(c.x - v.x) <= v.hw + c.size && Math.abs(c.y - v.y) <= v.hh + c.size); }
+    // Food the spectators see, too small to make out at this zoom (radius under FOOD_PX screen
+    // pixels): not to the core. Zoomed out over the whole map it was most of what the core drew
+    // (thousands of 1 px dots each frame). Our own connections' food is left alone.
+    var FOOD_PX = 1.6;
+    function tinyFood(v, c) { return !!(v && !settings.fmFood && c.size <= 25 && !(c.flags & 0x21) && !c.pid && c.size * v.s < FOOD_PX); }
+    // What goes to the core is gathered and sent as one cell update per frame (P.beforeFrame), right
+    // before the core draws: each spectator's update (18 x 25 a second) and each sweep (18 x 20)
+    // was a message of its own the core decrypted and parsed. Shown on screen it's the same: the
+    // core only draws at frames, and our connections' updates still go at once.
+    var pendRec = new Map(), pendGone = new Set();
+    function show(sid, c, full) { var p = pendRec.get(sid); if (p) p.c = c; else pendRec.set(sid, { c: c, full: full }); pendGone.delete(sid); }
+    function hide(sid) { pendRec.delete(sid); pendGone.add(sid); }
+    function flush() {
+      if (!pendRec.size && !pendGone.size) return;
+      var s = sock;
+      if (!s || s.readyState !== 1 || state.socket !== s) { pendRec.clear(); pendGone.clear(); return; }
+      var w = new Writer().u8(16).u8(0).u8(0);
+      pendRec.forEach(function (p, sid) { record(w, sid, p.c, p.full); });
+      w.u32(0).u8(pendGone.size & 255).u8((pendGone.size >> 8) & 255);
+      pendGone.forEach(function (sid) { w.u32(sid); });
+      pendRec.clear(); pendGone.clear();
+      s._toCore(w.out());
+    }
+    (P.beforeFrame = P.beforeFrame || []).push(flush);
+    // what a batch of one spectator's cells is checked against (worked out once, not per cell)
+    function batchCtx(sp) {
+      if (!sock || sock.readyState !== 1 || state.socket !== sock) return null;
+      var R = mapRect(); if (!R) return null;
+      return { tile: tileRect(R, sp.k), v: coreView(), g: gridOfOwn(), party: sock.isParty(), now: performance.now() };
+    }
     // sweep: only cells that come or go (moving ones go with their updates)
+    function check(sp, id, c, X, sweep) {
+      var sid = sp.sids[id];
+      if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
+      var want = inRect(X.tile, c.x, c.y) && inView(X.v, c) && !tinyFood(X.v, c) && !seenByUs(X, c);
+      if (want) { if (sweep && sp.shown[sid]) return; show(sid, c, !sp.shown[sid]); sp.shown[sid] = 1; }
+      else if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; }
+    }
+    // what spectator sp hands the core for these of its cells (ids), and the ones it lost (gone)
     function push(sp, ids, gone, sweep) {
-      if (!sock || sock.readyState !== 1 || state.socket !== sock) return;
-      var R = mapRect(sock); if (!R) return;
-      var tile = tileRect(R, sp.k), w = new Writer().u8(16).u8(0).u8(0), out = [], any = false, now = performance.now();
-      (gone || []).forEach(function (id) {
-        var sid = sp.sids[id];
-        if (sid !== undefined && sp.shown[sid]) { out.push(sid); delete sp.shown[sid]; }
-        if (sid !== undefined) delete sp.held[sid];
+      var X = batchCtx(sp); if (!X) return;
+      var i, id, sid, cells = sp.w.cells;
+      if (gone) for (i = 0; i < gone.length; i++) {
+        id = gone[i]; sid = sp.sids[id];
+        if (sid !== undefined) { if (sp.shown[sid]) { hide(sid); delete sp.shown[sid]; } delete sp.held[sid]; }
         delete sp.sids[id];
-      });
-      ids.forEach(function (id) {
-        var c = sp.w.cells[id]; if (!c) return;
-        var sid = sp.sids[id];
-        if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
-        var want = inRect(tile, c.x, c.y) && inCoreView(c.x, c.y, c.size) && !seenByUs(sp, sid, c, now);
-        if (want) { if (sweep && sp.shown[sid]) return; record(w, sid, c, !sp.shown[sid]); sp.shown[sid] = 1; any = true; }
-        else if (sp.shown[sid]) { out.push(sid); delete sp.shown[sid]; }
-      });
-      if (!any && !out.length) return;
-      w.u32(0).u8(out.length & 255).u8(out.length >> 8);
-      out.forEach(function (sid) { w.u32(sid); });
-      sock._toCore(w.out());
+      }
+      for (i = 0; i < ids.length; i++) { var c = cells[ids[i]]; if (c) check(sp, ids[i], c, X, sweep); }
+    }
+    // every cell of a spectator again (no arrays built: 18 of ~1000 ids every 50 ms before)
+    function sweep(sp) {
+      var X = batchCtx(sp); if (!X) return;
+      var cells = sp.w.cells;
+      for (var id in cells) check(sp, id, cells[id], X, true);
     }
     function removeAll(sp) {
-      var out = Object.keys(sp.shown).map(Number);
+      for (var sid in sp.shown) hide(+sid);
       sp.shown = {}; sp.held = {};
-      if (out.length && sock && sock.readyState === 1 && state.socket === sock) sock._toCore(removalPacket(out));
     }
     function send(sp, u8) {
       if (!sp.ws || sp.ws.readyState !== 1) return;
@@ -1022,7 +1056,8 @@
       // cells that don't move (food) aren't in updates: every 50 ms each spectator checks all of its
       // cells again (our views and the screen move over them)
       sweepTimer = setInterval(function () {
-        specs.forEach(function (sp) { if (sp) push(sp, Object.keys(sp.w.cells).map(Number), null, true); });
+        specs.forEach(function (sp) { if (sp && !sp.cal) sweep(sp); });
+        flush(); // frames not running (hidden tab): still goes
       }, 50);
     }
     function stop() {
@@ -1035,6 +1070,7 @@
         sp.ws.onclose = sp.ws.onmessage = null;
         try { sp.ws.close(); } catch (e) {}
       });
+      flush();
       sock = null; border = null;
     }
     // on in a party once cell 1 has its frame; again when that frame changes (a new cell-1
@@ -1045,7 +1081,7 @@
       if (sock !== want || border !== want.coreBorder) start(want);
     }, 500);
     // the core was cleared: what the spectators showed is gone
-    function onCoreReset() { specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
+    function onCoreReset() { pendRec.clear(); pendGone.clear(); specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
     return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS,
       pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
@@ -1159,7 +1195,7 @@
   P.mouseFix = mouseFix;
   var ring = P.ring = { targets: null, matched: 0 };
   var PINK = "#ff4fb4";
-  P.beforeFrame = [];
+  P.beforeFrame = P.beforeFrame || [];
   (function () {
     var rAF = boot.rAF, pending = null, next = 0, drew = false, idle = null;
     // The site caps the core at 25 fps in the menu (core.setFpsCap(25)): its loop then returns
@@ -1169,6 +1205,7 @@
       drew = false;
       ring.targets = settings.ring ? ringTargets() : null;
       ring.matched = 0;
+      ringHooks(!!ring.targets);
       for (var hi = 0; hi < P.beforeFrame.length; hi++) { try { P.beforeFrame[hi](); } catch (er) {} }
       zoomFrame = true;
       try { cb(t); } finally { fps.rings = ring.targets ? ring.matched : 0; ring.targets = null; zoomFrame = false; zoomRestore(); }
@@ -1200,6 +1237,9 @@
     // core then draws and picks cells for that scale, and maps the mouse with it (measured: the
     // mouse it sends is the point under the cursor as shown).
     var mainCtx = null, zoomFrame = false, zoomAddr = null, zoomNat = null, zoomSet = false;
+    // each hooked context's switch for the pink ring's hooks (see hook)
+    var hooked = [];
+    function ringHooks(on) { for (var i = 0; i < hooked.length; i++) hooked[i](on); }
     function zoomNow() { return settings.zoom ? zoom.extra : 1; }
     // the wheel sets zoom.goal; zoom.extra follows it smoothly, frame by frame (like the core's own)
     var zoomT = 0, outCheck = null;
@@ -1353,19 +1393,20 @@
         if ((zoomSet || !settings.grid) && ctx === mainCtx && ctx.fillStyle instanceof CanvasPattern) return gridFill(ctx, fr, w);
         return fr.apply(ctx, arguments);
       };
-      var lastTr = null, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
+      // (the last translate as two numbers: an array per call was garbage for every cell drawn)
+      var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1;
       ctx.translate = function (x, y) {
         if (afterScale) { afterScale = false; zoom.cam = [-x, -y]; if (ctx === mainCtx) zoomCheck(-x, -y); }
-        lastTr = [x, y];
+        hasTr = true; trX = x; trY = y;
         return tr.call(ctx, x, y);
       };
       ctx.scale = function (a, b) {
         if (zoomFrame && ctx === mainCtx) zoomStart();
         var cw = ctx.canvas.width, ch = ctx.canvas.height;
-        if (lastTr && Math.abs(lastTr[0] - cw / 2) < 2 && Math.abs(lastTr[1] - ch / 2) < 2 && a === b) {
-          lastTr = null; afterScale = true; zoom.s = a; zoom.sApplied = zoom.applied; zoom.at = performance.now();
+        if (hasTr && Math.abs(trX - cw / 2) < 2 && Math.abs(trY - ch / 2) < 2 && a === b) {
+          afterScale = true; zoom.s = a; zoom.sApplied = zoom.applied; zoom.at = performance.now();
         }
-        lastTr = null;
+        hasTr = false;
         return sc.call(ctx, a, b);
       };
       ctx.save = function () { depth++; fills[depth] = 0; if (ctx === mainCtx) drew = true; return sv.call(ctx); };
@@ -1375,20 +1416,31 @@
         if (ringDepth >= 0 && depth < ringDepth) ringDepth = -1;
         return r;
       };
+      // The pink ring's hooks (every path point of every cell goes through moveTo / lineTo / arc)
+      // are only on the context while there is a ring to draw (multibox, two cells): the rest of
+      // the time the core calls the browser's own functions. With the full map's thousands of
+      // cells a frame, a JS wrapper on each call cost a lot of frames.
+      var RH = {};
       // a party's yellow outline of our cells is two strokes after the border: pink as well
-      ctx.stroke = function () {
+      RH.stroke = function () {
         if (ringDepth >= 0 && depth >= ringDepth) ctx.strokeStyle = PINK;
         return st.apply(ctx, arguments);
       };
-      ctx.beginPath = function () { npts = 0; minX = minY = Infinity; maxX = maxY = -Infinity; return bp.call(ctx); };
+      RH.beginPath = function () { npts = 0; minX = minY = Infinity; maxX = maxY = -Infinity; return bp.call(ctx); };
       function pt(x, y) { npts++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
-      ctx.moveTo = function (x, y) { if (ring.targets) pt(x, y); return mt.call(ctx, x, y); };
-      ctx.lineTo = function (x, y) { if (ring.targets) pt(x, y); return lt.call(ctx, x, y); };
-      ctx.arc = function (x, y, r) { if (ring.targets) { pt(x - r, y - r); pt(x + r, y + r); } return ar.apply(ctx, arguments); };
+      RH.moveTo = function (x, y) { if (ring.targets) pt(x, y); return mt.call(ctx, x, y); };
+      RH.lineTo = function (x, y) { if (ring.targets) pt(x, y); return lt.call(ctx, x, y); };
+      RH.arc = function (x, y, r) { if (ring.targets) { pt(x - r, y - r); pt(x + r, y + r); } return ar.apply(ctx, arguments); };
+      var ringOn = false;
+      hooked.push(function (on) {
+        if (on === ringOn) return;
+        ringOn = on; ringDepth = -1; npts = 0;
+        for (var k in RH) { if (on) ctx[k] = RH[k]; else delete ctx[k]; }
+      });
       // The core draws a cell inside save()/restore(): first its border (the outer polygon, or circle
       // zoomed out, in a darker colour), then (parties) a yellow outline for our cells, then the
       // inside. The played cell's border is drawn pink, thicker.
-      ctx.fill = function () {
+      RH.fill = function () {
         var T = ring.targets, first = (fills[depth] = (fills[depth] || 0) + 1) === 1;
         if (!T || !first || npts < 2 || ringDepth >= 0) return fl.apply(ctx, arguments);
         var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, r = (maxX - minX) / 2, hit = null, hd = Infinity;
@@ -1571,7 +1623,8 @@
         '<label><input type="checkbox" data-set="ring"' + (settings.ring ? " checked" : "") + "> Pink ring</label>" +
         '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
       h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). On public servers they find their frame first, and a server may drop connections when one IP has many."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
-        '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span></div>";
+        '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span>" +
+        '<label title="Off: the spectators\' food is left out while it is about a pixel on screen (zoomed far out). Much faster with the full map."><input type="checkbox" data-set="fmFood"' + (settings.fmFood ? " checked" : "") + "> Tiny far food</label></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";
