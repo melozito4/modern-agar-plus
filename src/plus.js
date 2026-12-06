@@ -1599,7 +1599,9 @@
       if (di) ctx.drawImage = function (img, a, b, w) {
         if (worldDepth >= 0 && ctx === mainCtx) {
           var n = arguments.length, dw = n >= 9 ? arguments[7] : n >= 5 ? w : -1;
-          if (dw >= 0 && dw * zoom.s < 10) return;
+          // (the canvas' own scale decides: some skins are drawn in screen space, 36 px at scale 1,
+          // and the map's scale alone hid those. Asked only when the map's says it may be tiny)
+          if (dw >= 0 && dw * zoom.s < 10 && Math.abs(dw * ctx.getTransform().a) < 10) return;
         }
         return di.apply(ctx, arguments);
       };
