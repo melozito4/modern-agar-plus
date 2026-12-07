@@ -3,8 +3,9 @@
  * zoom out and the full map. Nothing of the game is replaced: the core keeps its own connection to
  * the server; this only listens to it (to know the map, our cells and the server), adds to the
  * canvas, the frame loop and WebSocket.prototype.send by wrapping what is there (so other
- * extensions' wrappers keep working, before or after this one), and corrects the mouse packet the
- * core sends when the view is zoomed out past its own limit.
+ * extensions' wrappers keep working, before or after this one), corrects the mouse packet the
+ * core sends when the view is zoomed out past its own limit, and gives the core the full map's
+ * cells that are big on screen (as server messages on its socket: it draws them as its own).
  * Built by tools/build-lite.js from src/proto.js, lite/*.js and the full map's code in src/plus.js.
  */
 (function () {
@@ -41,7 +42,6 @@
     var ds = new DecompressionStream("deflate");
     return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
   }
-  P.cellRecord = function () {}; // (the full map's cells are all drawn here, none go to the core)
 
   // ---------------------------------------------------------------- the core's memory
   (function () {
@@ -83,7 +83,15 @@
       get readyState() { return ws.readyState; },
       isParty: function () { return !!partyOf(url); },
       fullUrl: function () { var p = partyOf(url); return "wss://" + bareEndpoint(url) + (p ? "?party_id=" + encodeURIComponent(p) : ""); },
-      _toCore: function () {},
+      // a cell update for the core (the full map's cells that are big on screen): put into its
+      // socket as if the server had sent it, encrypted with the key the core decrypts with now
+      // (K ^ 31129, turned at each 18: our translator reads the same stream, so it has the same)
+      _toCore: function (u8) {
+        if (ws.readyState !== 1 || !t.ready) return;
+        var enc = xor(new Uint8Array(u8), t.inKey);
+        tap.injecting = true;
+        try { ws.dispatchEvent(new MessageEvent("message", { data: enc.buffer })); } finally { tap.injecting = false; }
+      },
       _sendTo: function (box, u8) {
         if (!box || !box.ws || box.ws.readyState !== 1) return;
         var out = box.t.fromCore(u8);
@@ -93,6 +101,7 @@
     state.socket = sock; state.endpoint = bareEndpoint(url); state.party = partyOf(url); state.pidColors = {};
     state.mode = state.party ? ":party" : state.mode === ":party" ? null : state.mode;
     ws.addEventListener("message", function (e) {
+      if (tap.injecting) return; // (ours, for the core)
       var out;
       try { out = t.fromServer(e.data); } catch (err) { return; }
       if (!tap.cands && t.ready) {

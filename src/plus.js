@@ -1074,12 +1074,16 @@
           }
         }
         if (dup) { e.lay = false; if (e.on) { e.on = false; hide(sid); } return; }
-        // every spectator cell is drawn by us (drawBig), whatever its size: in the core, pieces of one
-        // player that came from two spectators (their ticks a few ms apart) were pushed into each
-        // other by its jelly (dents, cut-off cells), and each cost it ~100 outline points
-        var k = skinKey(e, c), pic = k ? skinPic(k) : null;
-        e.pic = pic || null;
-        e.lay = true; if (e.on) { e.on = false; hide(sid); }
+        // Big enough on screen to be seen as a cell (name, skin, border, badges): the core's, drawn
+        // exactly as it draws its own. Only a few pixels wide: ours (drawBig), round, no jelly, one
+        // arc (the core's ~100 outline points a cell were most of its frame zoomed out). Few cells
+        // are big on screen at once, so the core gets few.
+        var px = c.size * 2 * zs;
+        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) {
+          var k = skinKey(e, c), pic = k ? skinPic(k) : null;
+          e.pic = pic || null;
+          e.lay = true; if (e.on) { e.on = false; hide(sid); }
+        } else { e.lay = false; if (!e.on) { e.on = true; show(sid, c, true); } }
         var gk = gx * 100000 + gy, L = vGrid.get(gk);
         if (L) L.push(e); else vGrid.set(gk, [e]);
       });
