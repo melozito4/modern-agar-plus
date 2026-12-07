@@ -1756,6 +1756,11 @@
       return false;
     }
     function seenByUs(X, c) { return mainSees(X.g, X.party, c.x, c.y, c.size) || justEaten(c.x, c.y, c.size, X.now); }
+    function ownPlayer(pid) {
+      if (!pid || !sock) return false;
+      for (var i = 0; i < sock.boxes.length; i++) { var b = sock.boxes[i]; if (b && b.t && b.t.playerId === pid) return true; }
+      return false;
+    }
     // a cell record for the core: full the first time (with its player id: its skin), position and size after
     function record(w, sid, c, full) { P.cellRecord(w, sid, c, full); }
     // The core's view (the last frame drawn) and a quarter screen around it. The core draws every
@@ -1821,7 +1826,8 @@
       var out = [];
       groups.forEach(function (list, col) {
         var p = new Path2D();
-        for (var i = 0; i < list.length; i++) { var c = list[i]; p.moveTo(c.x + c.size, c.y); p.arc(c.x, c.y, c.size, 0, 6.283185307179586); }
+        // (the core draws a pellet 5 units wider than its size: measured)
+        for (var i = 0; i < list.length; i++) { var c = list[i], rr = c.size + 5; p.moveTo(c.x + rr, c.y); p.arc(c.x, c.y, rr, 0, 6.283185307179586); }
         out.push({ col: col, p: p, list: list });
       });
       layerPaths = out; layerRects = null; layerDirty = false; builtAt = performance.now();
@@ -1830,7 +1836,7 @@
       if (layerRects) return layerRects;
       layerRects = layerPaths.map(function (g) {
         var p = new Path2D();
-        for (var i = 0; i < g.list.length; i++) { var c = g.list[i], h = c.size * 0.886; p.rect(c.x - h, c.y - h, 2 * h, 2 * h); }
+        for (var i = 0; i < g.list.length; i++) { var c = g.list[i], h = (c.size + 5) * 0.886; p.rect(c.x - h, c.y - h, 2 * h, 2 * h); }
         return { col: g.col, p: p };
       });
       return layerRects;
@@ -1981,7 +1987,9 @@
     function noJelly() {
       var c = qHook();
       if (!c) return;
-      var want = !!settings.fullmap;
+      // (the lite extension rounds only the full map's cells itself: P.fullmapRound; the core keeps
+      // the site's quality, jelly on our cells)
+      var want = !!settings.fullmap && !P.fullmapRound;
       if (want === forcedQ) return;
       forcedQ = want;
       try { c.__maplusSetQuality.call(c, want ? 4 : siteQ === null ? 1 : siteQ); } catch (e) {}
@@ -2030,19 +2038,19 @@
           var k = Math.min(1, (now - sp.at) / (sp.dt || 40));
           x = c.px + (c.x - c.px) * k; y = c.py + (c.y - c.py) * k;
         }
-        // as the core draws a cell (measured): its border the colour x 0.9, ~10 units wide; a skin
-        // 1.077 x the radius (over the border); the name's picture 0.8 x the radius high; no mass
-        // (the core shows only ours)
+        // as the core draws a cell (measured): round, 5 units wider than its size, the border the
+        // colour x 0.9 over those 5 units; a skin over all of it; the name's picture 0.8 x the size
+        // high; no mass (the core shows only ours)
         if (e.rgb !== c.rgb) {
           e.rgb = c.rgb;
           var q = c.rgb || [136, 136, 136];
           e.col = "rgb(" + q[0] + "," + q[1] + "," + q[2] + ")";
           e.dark = "rgb(" + (q[0] * 0.9 | 0) + "," + (q[1] * 0.9 | 0) + "," + (q[2] * 0.9 | 0) + ")";
         }
-        var edge = Math.min(10, r * 0.1);
-        ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
-        if (edge * zs > 0.5) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r - edge, 0, TAU); CRC2.fill.call(ctx); }
-        if (e.pic && r * zs > 3) { var ri = r * 1.077; CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
+        var ro = r + 5;
+        ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, ro, 0, TAU); CRC2.fill.call(ctx);
+        if (5 * zs > 0.5) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx); }
+        if (e.pic && r * zs > 3) CRC2.drawImage.call(ctx, e.pic, x - ro, y - ro, ro * 2, ro * 2);
         if (r * zs > 8 && !(c.flags & 1)) { var nm = nameOfCell(e, c); if (nm) drawLabel(ctx, nm, x, y, r * 0.8); }
       }
       CRC2.restore.call(ctx);
@@ -2064,7 +2072,9 @@
         if (inRect(X.tile, c.x, c.y) && !seenByUs(X, c)) layerSet(sid, c); else layerDel(sid);
         return;
       }
-      if (inRect(X.tile, c.x, c.y) && inView(X.v, c) && !seenByUs(X, c)) cand(sp, sid, c, sweep);
+      // (our own player's cells never come from a spectator: split pieces flying fast weren't always
+      // matched with ours, and a copy a tick behind was drawn where the piece wasn't)
+      if (inRect(X.tile, c.x, c.y) && inView(X.v, c) && !seenByUs(X, c) && !ownPlayer(c.pid)) cand(sp, sid, c, sweep);
       else if (sp.shown[sid]) uncand(sp, sid);
     }
     // what spectator sp hands the core for these of its cells (ids), and the ones it lost (gone)
@@ -2292,7 +2302,84 @@
     function frame(cb, t) {
       for (var i = 0; i < P.beforeFrame.length; i++) { try { P.beforeFrame[i](); } catch (er) {} }
       zoomFrame = true;
-      try { cb(t); } finally { zoomFrame = false; zoomRestore(); fps.frames++; }
+      roundPrep(); inFrame = true;
+      try { cb(t); } finally { inFrame = false; if (pathBuf) pathBuf = false; zoomFrame = false; zoomRestore(); fps.frames++; }
+    }
+
+    // The full map's cells round, ours and everything our connection sees as the core draws them
+    // (its quality, its jelly). With the jelly, the full map's cells (from spectators a few ms
+    // apart) squashed each other (dents). The core draws a cell's border and inside as two paths of
+    // points (moveTo, lineTo…, fill): on the main canvas, during a frame, each such path is held
+    // until it's used; one that isn't a cell our connection has (the full map's) becomes the circle
+    // its points lie on (the centre from opposite points, the radius their median: a dent moves
+    // only a few), the others go on as they were.
+    P.fullmapRound = true;
+    var inFrame = false, roundOn = false, mainList = [], pathBuf = false, pn = 0, pClosed = false;
+    var bx = new Float64Array(2048), by = new Float64Array(2048), tx = new Float64Array(1024), ty = new Float64Array(1024);
+    function roundPrep() {
+      mainList.length = 0;
+      var s = state.socket, b = s && s.readyState === 1 ? s.boxes[0] : null;
+      roundOn = !!(settings.fullmap && b && zoom.canvas);
+      if (!roundOn) return;
+      var cells = b.world.cells;
+      for (var id in cells) { var c = cells[id]; if (c.size > 25) mainList.push(c); }
+    }
+    function pushPt(x, y) {
+      if (pn >= bx.length) { var nx = new Float64Array(bx.length * 2), ny = new Float64Array(bx.length * 2); nx.set(bx); ny.set(by); bx = nx; by = ny; }
+      bx[pn] = x; by[pn] = y; pn++;
+    }
+    function median(a, n) { var v = a.subarray(0, n); v.sort(); return n & 1 ? v[n >> 1] : (v[n / 2 - 1] + v[n / 2]) / 2; }
+    function fitCircle() {
+      var n = pn;
+      if (n > 3 && Math.abs(bx[n - 1] - bx[0]) + Math.abs(by[n - 1] - by[0]) < 1e-6) n--;
+      var h = n >> 1;
+      if (h < 8) return null;
+      if (h > tx.length) { tx = new Float64Array(h * 2); ty = new Float64Array(h * 2); }
+      for (var k = 0; k < h; k++) { tx[k] = (bx[k] + bx[k + h]) / 2; ty[k] = (by[k] + by[k + h]) / 2; }
+      var cx = median(tx, h), cy = median(ty, h);
+      if (n > tx.length) { tx = new Float64Array(n * 2); ty = new Float64Array(n * 2); }
+      var step = 0;
+      for (var i = 0; i < n; i++) { var dx = bx[i] - cx, dy = by[i] - cy; tx[i] = Math.sqrt(dx * dx + dy * dy); if (i) step += Math.abs(tx[i] - tx[i - 1]); }
+      var r = median(tx, n);
+      // a virus (its spikes: every other point out, then in) stays as the core draws it
+      if (step / n > r * 0.02) return null;
+      return { x: cx, y: cy, r: r };
+    }
+    function ours(c) {
+      var tol = c.r * 0.35 + 30;
+      for (var i = 0; i < mainList.length; i++) {
+        var m = mainList[i];
+        if (Math.abs(m.x - c.x) < tol && Math.abs(m.y - c.y) < tol && Math.abs(m.size - c.r) < tol) return true;
+      }
+      return false;
+    }
+    var PT = { mt: null, lt: null, cp: null, ac: null };
+    function flushPath(ctx) {
+      pathBuf = false;
+      if (pn >= 16) {
+        var c = fitCircle();
+        if (c && c.r > 0 && !ours(c)) { PT.ac.call(ctx, c.x, c.y, c.r, 0, 6.283185307179586); if (pClosed) PT.cp.call(ctx); return; }
+      }
+      PT.mt.call(ctx, bx[0], by[0]);
+      for (var i = 1; i < pn; i++) PT.lt.call(ctx, bx[i], by[i]);
+      if (pClosed) PT.cp.call(ctx);
+    }
+    function roundHooks(ctx) {
+      var mt = PT.mt = ctx.moveTo, lt = PT.lt = ctx.lineTo, cp = PT.cp = ctx.closePath, ac = PT.ac = ctx.arc, bp = ctx.beginPath;
+      ctx.moveTo = function (x, y) {
+        if (pathBuf) flushPath(ctx);
+        if (!inFrame || !roundOn) return mt.call(ctx, x, y);
+        pathBuf = true; pn = 0; pClosed = false; pushPt(x, y);
+      };
+      ctx.lineTo = function (x, y) { if (pathBuf) { pushPt(x, y); return; } return lt.call(ctx, x, y); };
+      ctx.closePath = function () { if (pathBuf) { pClosed = true; return; } return cp.call(ctx); };
+      ctx.beginPath = function () { pathBuf = false; return bp.call(ctx); };
+      ctx.arc = function () { if (pathBuf) flushPath(ctx); return ac.apply(ctx, arguments); };
+      ["fill", "stroke", "clip", "rect", "arcTo", "ellipse", "quadraticCurveTo", "bezierCurveTo", "isPointInPath"].forEach(function (k) {
+        var f = ctx[k];
+        if (typeof f !== "function") return;
+        ctx[k] = function () { if (pathBuf) flushPath(ctx); return f.apply(ctx, arguments); };
+      });
     }
 
     // Unlimited zoom (Modern Agar Plus'): the core zooms out only to canvas width / 1920 and draws
@@ -2409,7 +2496,7 @@
     };
     function hook(ctx, canvas) {
       ctx.__maplusLite = true;
-      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; }
+      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; roundHooks(ctx); }
       var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect;
       var hasTr = false, trX = 0, trY = 0, afterScale = false;
       ctx.fillRect = function (x, y, w) {
