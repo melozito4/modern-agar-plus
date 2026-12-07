@@ -47,6 +47,9 @@ rep("        hookWebSocket();\n",
   "            try { const u = window.__maplusBots && window.__maplusBots.server(); if (u) botConfig.agarServer = u; } catch (e) {}\n" +
   "        }, 500);\n");
 
+// debugging / the script: MAPlus.scarz = { config, bots }
+rep("    const bots = [];\n", "    const bots = [];\n    if (MP) MP.scarz = { config: botConfig, bots: bots };\n");
+
 // its settings under the script's keys (maplus_bots_*): nothing of agar.io's own storage
 rep("const v = localStorage.getItem(key);", "const v = localStorage.getItem(\"maplus_bots_\" + key);");
 rep("try { localStorage.setItem(key, value); } catch (e) {}", "try { localStorage.setItem(\"maplus_bots_\" + key, value); } catch (e) {}");

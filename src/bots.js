@@ -836,6 +836,7 @@
     const clientTarget = { x: 0, y: 0, at: 0 };
 
     const bots = [];
+    if (MP) MP.scarz = { config: botConfig, bots: bots };
     let superviseTimer = null;
     let isStarting = false;
     let isStopping = false;
