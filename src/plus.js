@@ -179,6 +179,7 @@
     var full = idx === 0 && !opts.restart ? this.url : this.fullUrl();
     log("connect cell " + (idx + 1), full);
     var ws = box.ws = new RealWS(full);
+    if (idx !== 0) ws.__scarz = true; // (bots: see P.bots)
     ws.binaryType = "arraybuffer";
     ws.onopen = function () {
       Translator.handshake().forEach(function (p) { ws.send(p); });
@@ -1254,6 +1255,7 @@
         park();
       };
       var ws = sp.ws = new RealWS("wss://" + state.endpoint + (party ? "?party_id=" + encodeURIComponent(state.party) : ""));
+      ws.__scarz = true; // (bots: not the game's socket)
       ws.binaryType = "arraybuffer";
       ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
       ws.onmessage = function (e) {
@@ -1369,6 +1371,21 @@
     return "watching for " + (sec || 10) + " s…";
   };
 
+  // ---------------------------------------------------------------- bots (ScarzBots)
+  // Bots on their own connections to our server want where the played cell is heading: the mouse
+  // the core sends for it, in the core's frame, made relative to the map's centre (each bot adds its
+  // own map's centre: in a party every connection's map is only shifted). null while not playing.
+  P.bots = window.__maplusBots = {
+    mouse: function () {
+      var s = state.socket, b = s && s.readyState === 1 ? (s.boxes[s.active] || s.boxes[0]) : null, B = s && s.coreBorder;
+      if (!b || !b.lastMouse || !B) return null;
+      var dv = new DataView(b.lastMouse.buffer, b.lastMouse.byteOffset, 13);
+      return { x: dv.getInt32(1, true) - (B[0] + B[2]) / 2, y: dv.getInt32(5, true) - (B[1] + B[3]) / 2 };
+    },
+    server: function () { var s = state.socket; return s && s.readyState === 1 ? s.fullUrl() : null; },
+    mode: function () { return state.mode; }
+  };
+
   // ---------------------------------------------------------------- server list
   var servers = P.servers = (function () {
     var list = [], key = "", scanning = false, probeQ = [], probing = false, note = "";
@@ -1409,7 +1426,7 @@
         try { ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); } catch (er) {}
         ui.refresh(); setTimeout(probeNext, 200);
       }
-      try { ws = new RealWS("wss://" + e.ep); } catch (er) { finish(); return; }
+      try { ws = new RealWS("wss://" + e.ep); ws.__scarz = true; } catch (er) { finish(); return; }
       ws.binaryType = "arraybuffer";
       ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
       ws.onmessage = function (m) {

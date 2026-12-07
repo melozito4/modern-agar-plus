@@ -66,7 +66,8 @@
   Placeholder.prototype.addEventListener = function (t, fn) { (this._ls[t] = this._ls[t] || []).push(fn); };
   Placeholder.prototype.removeEventListener = function (t, fn) { var a = this._ls[t]; if (a && a.indexOf(fn) >= 0) a.splice(a.indexOf(fn), 1); };
   window.WebSocket = function (url, protocols) {
-    if (isGameUrl(url)) {
+    // only the core's own socket (other scripts' sockets to a game server, bots for one, stay plain)
+    if (isGameUrl(url) && fromCore()) {
       if (boot.GameSocket) return new boot.GameSocket(url);
       var p = new Placeholder(url);
       boot.pending.push(p);
