@@ -27,6 +27,19 @@ new Function(code); // valid JS
 const out = path.join(root, "lite", "dist");
 fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, "maplus-lite.js"), code);
+// the same as a userscript (Tampermonkey: one file, nothing fetched)
+fs.writeFileSync(path.join(out, "maplus-lite.user.js"), [
+  "// ==UserScript==",
+  "// @name         agar.io Full Map + Zoom",
+  "// @namespace    maplus-lite",
+  `// @version      ${pkg.version}`,
+  "// @description  agar.io as it is, with unlimited zoom out and the full map (Alt+M)",
+  "// @match        https://agar.io/*",
+  "// @run-at       document-start",
+  "// @grant        none",
+  "// ==/UserScript==",
+  ""
+].join("\n") + code);
 fs.writeFileSync(path.join(out, "manifest.json"), JSON.stringify({
   manifest_version: 3,
   name: "agar.io Full Map + Zoom",

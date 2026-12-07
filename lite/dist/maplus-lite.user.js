@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         agar.io Full Map + Zoom
 // @namespace    maplus-lite
-// @version      1.0
-// @description  agar.io normal + zoom out ilimitado + full map (Alt+M)
+// @version      0.1.19
+// @description  agar.io as it is, with unlimited zoom out and the full map (Alt+M)
 // @match        https://agar.io/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
-
 /*
  * Modern Agar Plus: pure protocol parts (no DOM). Runs in the page and under Node (tests).
  *
@@ -1250,8 +1249,9 @@
  * zoom out and the full map. Nothing of the game is replaced: the core keeps its own connection to
  * the server; this only listens to it (to know the map, our cells and the server), adds to the
  * canvas, the frame loop and WebSocket.prototype.send by wrapping what is there (so other
- * extensions' wrappers keep working, before or after this one), and corrects the mouse packet the
- * core sends when the view is zoomed out past its own limit.
+ * extensions' wrappers keep working, before or after this one), corrects the mouse packet the
+ * core sends when the view is zoomed out past its own limit, and gives the core the full map's
+ * cells that are big on screen (as server messages on its socket: it draws them as its own).
  * Built by tools/build-lite.js from src/proto.js, lite/*.js and the full map's code in src/plus.js.
  */
 (function () {
@@ -1288,7 +1288,6 @@
     var ds = new DecompressionStream("deflate");
     return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
   }
-  P.cellRecord = function () {}; // (the full map's cells are all drawn here, none go to the core)
 
   // ---------------------------------------------------------------- the core's memory
   (function () {
@@ -1330,7 +1329,15 @@
       get readyState() { return ws.readyState; },
       isParty: function () { return !!partyOf(url); },
       fullUrl: function () { var p = partyOf(url); return "wss://" + bareEndpoint(url) + (p ? "?party_id=" + encodeURIComponent(p) : ""); },
-      _toCore: function () {},
+      // a cell update for the core (the full map's cells that are big on screen): put into its
+      // socket as if the server had sent it, encrypted with the key the core decrypts with now
+      // (K ^ 31129, turned at each 18: our translator reads the same stream, so it has the same)
+      _toCore: function (u8) {
+        if (ws.readyState !== 1 || !t.ready) return;
+        var enc = xor(new Uint8Array(u8), t.inKey);
+        tap.injecting = true;
+        try { ws.dispatchEvent(new MessageEvent("message", { data: enc.buffer })); } finally { tap.injecting = false; }
+      },
       _sendTo: function (box, u8) {
         if (!box || !box.ws || box.ws.readyState !== 1) return;
         var out = box.t.fromCore(u8);
@@ -1340,6 +1347,7 @@
     state.socket = sock; state.endpoint = bareEndpoint(url); state.party = partyOf(url); state.pidColors = {};
     state.mode = state.party ? ":party" : state.mode === ":party" ? null : state.mode;
     ws.addEventListener("message", function (e) {
+      if (tap.injecting) return; // (ours, for the core)
       var out;
       try { out = t.fromServer(e.data); } catch (err) { return; }
       if (!tap.cands && t.ready) {
@@ -1817,17 +1825,46 @@
           }
         }
         if (dup) { e.lay = false; if (e.on) { e.on = false; hide(sid); } return; }
-        // every spectator cell is drawn by us (drawBig), whatever its size: in the core, pieces of one
-        // player that came from two spectators (their ticks a few ms apart) were pushed into each
-        // other by its jelly (dents, cut-off cells), and each cost it ~100 outline points
-        var k = skinKey(e, c), pic = k ? skinPic(k) : null;
-        e.pic = pic || null;
-        e.lay = true; if (e.on) { e.on = false; hide(sid); }
+        // Big enough on screen to be seen as a cell (name, skin, border, badges): the core's, drawn
+        // exactly as it draws its own. Only a few pixels wide: ours (drawBig), round, no jelly, one
+        // arc (the core's ~100 outline points a cell were most of its frame zoomed out). Few cells
+        // are big on screen at once, so the core gets few.
+        var px = c.size * 2 * zs;
+        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) {
+          var k = skinKey(e, c), pic = k ? skinPic(k) : null;
+          e.pic = pic || null;
+          e.lay = true; if (e.on) { e.on = false; hide(sid); }
+        } else { e.lay = false; if (!e.on) { e.on = true; show(sid, c, true); } }
         var gk = gx * 100000 + gy, L = vGrid.get(gk);
         if (L) L.push(e); else vGrid.set(gk, [e]);
       });
     }
-    (P.beforeFrame = P.beforeFrame || []).push(function () { verify(); flush(); });
+    (P.beforeFrame = P.beforeFrame || []).push(function () { noJelly(); verify(); flush(); });
+    // With the full map on, the core draws at its "Very Low" quality (core.setQuality(4), without
+    // the site's lower resolution that goes with it): cells are round, no jelly. With the jelly,
+    // pieces next to each other (from different spectators, a few ms apart) squashed each other's
+    // outline (dents), and every cell was a polygon of ~1 point per unit of radius (~24k points a
+    // frame zoomed out, ~400 without). The site's own choice is kept and put back when it's off.
+    var siteQ = null, forcedQ = false;
+    function qHook() {
+      var c = window.core;
+      if (!c || typeof c.setQuality !== "function") return null;
+      if (!c.__maplusSetQuality) {
+        var orig = c.__maplusSetQuality = c.setQuality;
+        c.setQuality = function (q) { siteQ = q; return orig.call(c, forcedQ ? 4 : q); };
+      }
+      return c;
+    }
+    // (in place as soon as the core is: the site sets its quality once it's loaded)
+    var qTimer = setInterval(function () { if (qHook()) clearInterval(qTimer); }, 20);
+    function noJelly() {
+      var c = qHook();
+      if (!c) return;
+      var want = !!settings.fullmap;
+      if (want === forcedQ) return;
+      forcedQ = want;
+      try { c.__maplusSetQuality.call(c, want ? 4 : siteQ === null ? 1 : siteQ); } catch (e) {}
+    }
     // where a cell is now: between its last two updates (the core moves its cells smoothly; a
     // spectator's come 25 times a second)
     var bigArr = [];
@@ -1872,21 +1909,20 @@
           var k = Math.min(1, (now - sp.at) / (sp.dt || 40));
           x = c.px + (c.x - c.px) * k; y = c.py + (c.y - c.py) * k;
         }
+        // as the core draws a cell (measured): its border the colour x 0.9, ~10 units wide; a skin
+        // 1.077 x the radius (over the border); the name's picture 0.8 x the radius high; no mass
+        // (the core shows only ours)
         if (e.rgb !== c.rgb) {
           e.rgb = c.rgb;
           var q = c.rgb || [136, 136, 136];
           e.col = "rgb(" + q[0] + "," + q[1] + "," + q[2] + ")";
-          e.dark = "rgb(" + (q[0] * 0.8 | 0) + "," + (q[1] * 0.8 | 0) + "," + (q[2] * 0.8 | 0) + ")";
+          e.dark = "rgb(" + (q[0] * 0.9 | 0) + "," + (q[1] * 0.9 | 0) + "," + (q[2] * 0.9 | 0) + ")";
         }
-        var edge = Math.max(r * ((c.flags & 1) ? 0.12 : 0.06), 1 / zs); // the darker border (a virus' thicker)
+        var edge = Math.min(10, r * 0.1);
         ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
-        if (r * zs > 2) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, Math.max(0, r - edge), 0, TAU); CRC2.fill.call(ctx); }
-        if (e.pic && r * zs > 3) { var ri = Math.max(0, r - edge); CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
-        if (r * zs > 12 && !(c.flags & 1)) {
-          var nm = nameOfCell(e, c), th = Math.max(r * 0.34, 9 / zs), showMass = r >= 40 && r * zs > 22;
-          if (nm) drawLabel(ctx, nm, x, showMass ? y - th * 0.15 : y, th);
-          if (showMass) drawLabel(ctx, String(Math.floor(r * r / 100)), x, y + th * (nm ? 0.75 : 0), th * 0.62);
-        }
+        if (edge * zs > 0.5) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r - edge, 0, TAU); CRC2.fill.call(ctx); }
+        if (e.pic && r * zs > 3) { var ri = r * 1.077; CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
+        if (r * zs > 8 && !(c.flags & 1)) { var nm = nameOfCell(e, c); if (nm) drawLabel(ctx, nm, x, y, r * 0.8); }
       }
       CRC2.restore.call(ctx);
     }
