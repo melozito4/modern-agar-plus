@@ -1830,7 +1830,32 @@
         if (L) L.push(e); else vGrid.set(gk, [e]);
       });
     }
-    (P.beforeFrame = P.beforeFrame || []).push(function () { verify(); flush(); });
+    (P.beforeFrame = P.beforeFrame || []).push(function () { noJelly(); verify(); flush(); });
+    // With the full map on, the core draws at its "Very Low" quality (core.setQuality(4), without
+    // the site's lower resolution that goes with it): cells are round, no jelly. With the jelly,
+    // pieces next to each other (from different spectators, a few ms apart) squashed each other's
+    // outline (dents), and every cell was a polygon of ~1 point per unit of radius (~24k points a
+    // frame zoomed out, ~400 without). The site's own choice is kept and put back when it's off.
+    var siteQ = null, forcedQ = false;
+    function qHook() {
+      var c = window.core;
+      if (!c || typeof c.setQuality !== "function") return null;
+      if (!c.__maplusSetQuality) {
+        var orig = c.__maplusSetQuality = c.setQuality;
+        c.setQuality = function (q) { siteQ = q; return orig.call(c, forcedQ ? 4 : q); };
+      }
+      return c;
+    }
+    // (in place as soon as the core is: the site sets its quality once it's loaded)
+    var qTimer = setInterval(function () { if (qHook()) clearInterval(qTimer); }, 20);
+    function noJelly() {
+      var c = qHook();
+      if (!c) return;
+      var want = !!settings.fullmap;
+      if (want === forcedQ) return;
+      forcedQ = want;
+      try { c.__maplusSetQuality.call(c, want ? 4 : siteQ === null ? 1 : siteQ); } catch (e) {}
+    }
     // where a cell is now: between its last two updates (the core moves its cells smoothly; a
     // spectator's come 25 times a second)
     var bigArr = [];
@@ -1875,21 +1900,20 @@
           var k = Math.min(1, (now - sp.at) / (sp.dt || 40));
           x = c.px + (c.x - c.px) * k; y = c.py + (c.y - c.py) * k;
         }
+        // as the core draws a cell (measured): its border the colour x 0.9, ~10 units wide; a skin
+        // 1.077 x the radius (over the border); the name's picture 0.8 x the radius high; no mass
+        // (the core shows only ours)
         if (e.rgb !== c.rgb) {
           e.rgb = c.rgb;
           var q = c.rgb || [136, 136, 136];
           e.col = "rgb(" + q[0] + "," + q[1] + "," + q[2] + ")";
-          e.dark = "rgb(" + (q[0] * 0.8 | 0) + "," + (q[1] * 0.8 | 0) + "," + (q[2] * 0.8 | 0) + ")";
+          e.dark = "rgb(" + (q[0] * 0.9 | 0) + "," + (q[1] * 0.9 | 0) + "," + (q[2] * 0.9 | 0) + ")";
         }
-        var edge = Math.max(r * ((c.flags & 1) ? 0.12 : 0.06), 1 / zs); // the darker border (a virus' thicker)
+        var edge = Math.min(10, r * 0.1);
         ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
-        if (r * zs > 2) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, Math.max(0, r - edge), 0, TAU); CRC2.fill.call(ctx); }
-        if (e.pic && r * zs > 3) { var ri = Math.max(0, r - edge); CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
-        if (r * zs > 12 && !(c.flags & 1)) {
-          var nm = nameOfCell(e, c), th = Math.max(r * 0.34, 9 / zs), showMass = r >= 40 && r * zs > 22;
-          if (nm) drawLabel(ctx, nm, x, showMass ? y - th * 0.15 : y, th);
-          if (showMass) drawLabel(ctx, String(Math.floor(r * r / 100)), x, y + th * (nm ? 0.75 : 0), th * 0.62);
-        }
+        if (edge * zs > 0.5) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r - edge, 0, TAU); CRC2.fill.call(ctx); }
+        if (e.pic && r * zs > 3) { var ri = r * 1.077; CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
+        if (r * zs > 8 && !(c.flags & 1)) { var nm = nameOfCell(e, c); if (nm) drawLabel(ctx, nm, x, y, r * 0.8); }
       }
       CRC2.restore.call(ctx);
     }
