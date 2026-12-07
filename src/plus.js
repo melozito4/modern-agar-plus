@@ -1209,10 +1209,10 @@
       return a;
     }
     // parts of the map left without a spectator (the server's connection limit): tried again later
-    var resting = {};
+    var resting = {}, fails = {};
     function rest(k, s) {
       resting[k] = Date.now();
-      log("full map: spectator", k + 1, "turned away (too many connections from this IP): its part waits 2 min");
+      log("full map: spectator", k + 1, "makes room for cell 2: its part waits 2 min");
       setTimeout(function () { if (resting[k] && sock === s) { delete resting[k]; if (!specs[k]) open(k, s); } }, 120000);
     }
     // room for one of our own connections: the spectator farthest from the view goes (and rests)
@@ -1313,8 +1313,12 @@
         // turned away at once (the server's limit of connections from one IP, the bots' and ours
         // together): this part of the map goes without a spectator for a while (trying again and
         // again only took turns with our other connections, cell 2's too)
-        if (!sp.openedAt || Date.now() - sp.openedAt < 3000) { rest(k, s); return; }
-        setTimeout(function () { if (!specs[k] && sock === s) open(k, s); }, 3000); // dropped: again in a moment
+        // turned away at once (the server takes so many connections from one IP, and so many a
+        // moment): again later and later (3, 6, 12… 60 s), not every 3 s against our other ones
+        var quick = !sp.openedAt || Date.now() - sp.openedAt < 3000;
+        fails[k] = quick ? (fails[k] || 0) + 1 : 0;
+        var wait = quick ? Math.min(60000, 3000 * Math.pow(2, fails[k] - 1)) : 3000;
+        setTimeout(function () { if (!specs[k] && sock === s) open(k, s); }, wait); // dropped: again in a moment
       };
       specs[k] = sp;
       log("full map: spectator", k + 1, "of", COLS * ROWS);
@@ -1335,7 +1339,7 @@
     }
     function stop() {
       clearInterval(sweepTimer); sweepTimer = null;
-      resting = {};
+      resting = {}; fails = {};
       var old = specs; specs = [];
       old.forEach(function (sp) {
         if (!sp) return;
