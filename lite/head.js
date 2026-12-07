@@ -1,0 +1,171 @@
+/*
+ * agar.io Full Map + Zoom (Modern Agar Plus "lite"): the official client as it is, plus unlimited
+ * zoom out and the full map. Nothing of the game is replaced: the core keeps its own connection to
+ * the server; this only listens to it (to know the map, our cells and the server), adds to the
+ * canvas, the frame loop and WebSocket.prototype.send by wrapping what is there (so other
+ * extensions' wrappers keep working, before or after this one), and corrects the mouse packet the
+ * core sends when the view is zoomed out past its own limit.
+ * Built by tools/build-lite.js from src/proto.js, lite/*.js and the full map's code in src/plus.js.
+ */
+(function () {
+  "use strict";
+  var P = window.MAPlus;
+  // the full Modern Agar Plus userscript does all of this already
+  if (!P || window.__maplusPage || window.__maplusLite) return;
+  window.__maplusLite = true;
+
+  var CFG = P.CFG, Translator = P.Translator, World = P.World, Writer = P.Writer;
+  var Account = P.Account, pbDecode = P.pbDecode, pbStr = P.pbStr;
+  var xfPacket = P.xfPacket, xfInv = P.xfInv, fitFrames = P.fitFrames, XF_MATS = P.XF_MATS, cellUpdates = P.cellUpdates;
+  var DEBUG = /[?&]maplus_debug=1/.test(location.search);
+  var log = function () { if (DEBUG) console.log.apply(console, ["[maplus-lite]"].concat([].slice.call(arguments))); };
+  var warn = function () { console.warn.apply(console, ["[maplus-lite]"].concat([].slice.call(arguments))); };
+  var RealWS = window.WebSocket;
+  var state = P.state = { socket: null, region: null, mode: null, endpoint: null, party: null };
+  var wasm = P.wasm = { memory: null };
+
+  // settings: the full map on/off (Alt+M), kept under this extension's own key
+  var LKEY = "maplite_fullmap";
+  var settings = P.settings = { fullmap: true, zoom: true, grid: true, autoZoom: true };
+  try { var sv0 = localStorage.getItem(LKEY); if (sv0 !== null) settings.fullmap = sv0 === "1"; } catch (e) {}
+  function saveSettings() { try { localStorage.setItem(LKEY, settings.fullmap ? "1" : "0"); } catch (e) {} }
+  var ui = { refresh: function () { if (P.badge) P.badge(); } };
+
+  function fromCore() { return String(new Error().stack || "").indexOf("agario.core") >= 0; }
+  function isGameUrl(url) { return /^wss?:\/\//.test(url) && /miniclippt\.com\//.test(url) && !/webbouncer/.test(url); }
+  function bareEndpoint(url) { return String(url).replace(/^wss?:\/\//, "").replace(/\?.*$/, ""); }
+  function partyOf(url) { var m = /[?&]party_id=([^&]+)/.exec(url); return m ? decodeURIComponent(m[1]) : null; }
+  function uiHost() { try { return window.MC && MC.getHost ? MC.getHost() : null; } catch (e) { return null; } }
+  function sharedColor(pid, rgb) { var tb = state.pidColors || (state.pidColors = {}); return tb[pid] || (tb[pid] = rgb); }
+  function inflate(u8) {
+    var ds = new DecompressionStream("deflate");
+    return new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer().then(function (b) { return new Uint8Array(b); });
+  }
+  P.cellRecord = function () {}; // (the full map's cells are all drawn here, none go to the core)
+
+  // ---------------------------------------------------------------- the core's memory
+  (function () {
+    var WA = window.WebAssembly;
+    if (!WA) return;
+    function grab(res, imports) {
+      try {
+        var inst = res && (res.instance || res), ex = inst && inst.exports, k;
+        if (ex) for (k in ex) if (ex[k] instanceof WA.Memory) wasm.memory = ex[k];
+        if (!wasm.memory && imports && imports.env) for (k in imports.env) if (imports.env[k] instanceof WA.Memory) wasm.memory = imports.env[k];
+      } catch (e) {}
+      return res;
+    }
+    var i0 = WA.instantiate, s0 = WA.instantiateStreaming;
+    WA.instantiate = function (src, imports) { return i0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
+    if (s0) WA.instantiateStreaming = function (src, imports) { return s0.apply(this, arguments).then(function (r) { return grab(r, imports); }); };
+  })();
+
+  // ---------------------------------------------------------------- listening to the core's connection
+  // The core's socket is found at its first send (the core's own call: agario.core.js on the stack).
+  // From then on its messages are read with a translator of our own (the same decryption as the
+  // core's: K ^ 31129 after the 241), into a World in the core's frame (the server's own: nothing
+  // is moved). What the core sends is passed on untouched, except its mouse packets while the view
+  // is zoomed out past the core's limit: decrypted with the key the core uses (murmur2 of the host
+  // it keyed on + the server's version, turning after every packet), the point under the cursor
+  // put in, encrypted again with the same key.
+  var taps = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  var protoSend = RealWS.prototype.send;
+  var M = 0x5bd1e995;
+  function rot(e) { e = Math.imul(e, M); e = Math.imul(e >>> 24 ^ e, M) ^ 114296087; e = Math.imul(e >>> 13 ^ e, M); return (e >>> 15 ^ e) >>> 0; }
+  var CORE_OPS = { 0: 1, 1: 1, 16: 1, 17: 1, 18: 1, 19: 1, 20: 1, 21: 1, 22: 1, 23: 1, 24: 1, 25: 1, 26: 1, 102: 1, 227: 1 };
+  function openTap(ws) {
+    var url = ws.url, t = new Translator(bareEndpoint(url)), world = new World();
+    t.modern = true; t.injectNick = false;
+    var tap = { ws: ws, url: url, t: t, world: world, key: null, cands: null };
+    var box0 = { idx: 0, t: t, world: world, ws: ws, cal: null, own: function () { return t.ownIds; } };
+    var sock = tap.sock = {
+      url: url, boxes: [box0], active: 0, coreBorder: null,
+      get readyState() { return ws.readyState; },
+      isParty: function () { return !!partyOf(url); },
+      fullUrl: function () { var p = partyOf(url); return "wss://" + bareEndpoint(url) + (p ? "?party_id=" + encodeURIComponent(p) : ""); },
+      _toCore: function () {},
+      _sendTo: function (box, u8) {
+        if (!box || !box.ws || box.ws.readyState !== 1) return;
+        var out = box.t.fromCore(u8);
+        for (var i = 0; i < out.toServer.length; i++) box.ws.send(out.toServer[i]);
+      }
+    };
+    state.socket = sock; state.endpoint = bareEndpoint(url); state.party = partyOf(url); state.pidColors = {};
+    state.mode = state.party ? ":party" : state.mode === ":party" ? null : state.mode;
+    ws.addEventListener("message", function (e) {
+      var out;
+      try { out = t.fromServer(e.data); } catch (err) { return; }
+      if (!tap.cands && t.ready) {
+        tap.K = t.serverKey;
+        var ver = t.serverVersion || "", seen = {};
+        tap.cands = [];
+        [String(url).replace(/^wss?:\/\//, ""), bareEndpoint(url), String(uiHost() || "").replace(/^wss?:\/\//, "")].forEach(function (u) {
+          if (u && !seen[u]) { seen[u] = 1; tap.cands.push(P.murmur2(u + ver, 255)); }
+        });
+      }
+      for (var j = 0; j < out.toCore.length; j++) {
+        var b = out.toCore[j], op = b[0];
+        var fmPts = op === 16 && state.socket === sock ? fullmap.onBoxCells(world, b) : null;
+        world.apply(b);
+        if (fmPts) fullmap.syncAround(fmPts, world, b);
+        if (op === 64 && !sock.coreBorder && t.border) sock.coreBorder = t.border.slice();
+      }
+    });
+    if (taps) taps.set(ws, tap);
+    log("listening to the game's connection", state.endpoint, state.party ? "(party)" : "");
+    return tap;
+  }
+  function xor(u8, key) { return P.xorInPlace(u8, key); }
+  function tapSend(tap, ws, data, args) {
+    if (!tap.t.ready || !tap.cands) return protoSend.apply(ws, args); // its FE / FF, before the 241
+    var u8 = data instanceof ArrayBuffer ? new Uint8Array(data.slice(0)) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) : null;
+    if (!u8) return protoSend.apply(ws, args);
+    if (tap.key === null) {
+      var pick = null, i, d;
+      for (i = 0; i < tap.cands.length && pick === null; i++) {
+        d = xor(new Uint8Array(u8), tap.cands[i]);
+        if (d[0] === 16 && d.length === 13 && new DataView(d.buffer).getUint32(9, true) === tap.K) pick = tap.cands[i];
+      }
+      for (i = 0; i < tap.cands.length && pick === null; i++) { d = xor(new Uint8Array(u8), tap.cands[i]); if (CORE_OPS[d[0]]) pick = tap.cands[i]; }
+      tap.key = pick === null ? tap.cands[0] : pick;
+    }
+    var key = tap.key;
+    tap.key = rot(key);
+    if (u8.length === 13 && zoom.applied !== 1) {
+      var plain = xor(new Uint8Array(u8), key);
+      if (plain[0] === 16) {
+        var fixed = mouseFix(plain);
+        if (fixed !== plain) return protoSend.call(ws, xor(fixed, key).buffer);
+      }
+    }
+    return protoSend.apply(ws, args);
+  }
+  RealWS.prototype.send = function (data) {
+    var tap = taps ? taps.get(this) : this.__maplusTap;
+    if (!tap && isGameUrl(this.url) && fromCore()) { tap = openTap(this); if (!taps) this.__maplusTap = tap; }
+    if (tap) return tapSend(tap, this, data, arguments);
+    return protoSend.apply(this, arguments);
+  };
+
+  // the mouse with our zoom: the point under the cursor, from the scale and camera of the last frame
+  var zoom = P.zoom = { extra: 1, goal: 1, cam: null, s: 1, natural: 0, applied: 1, canvas: null };
+  var cursor = { x: 0, y: 0, at: 0 };
+  window.addEventListener("mousemove", function (e) { cursor.x = e.clientX; cursor.y = e.clientY; cursor.at = performance.now(); }, true);
+  function mouseFix(u8) {
+    var e = zoom.applied, cv = zoom.canvas, cam = zoom.cam;
+    if (e === 1 || !cv || !cam || !(zoom.s > 0) || !cursor.at) return u8;
+    var r = cv.getBoundingClientRect();
+    if (!r.width || !r.height) return u8;
+    var out = new Uint8Array(u8), dv = new DataView(out.buffer);
+    var px = (cursor.x - r.left) * cv.width / r.width, py = (cursor.y - r.top) * cv.height / r.height;
+    dv.setInt32(1, Math.round(cam[0] + (px - cv.width / 2) / zoom.s), true);
+    dv.setInt32(5, Math.round(cam[1] + (py - cv.height / 2) / zoom.s), true);
+    return out;
+  }
+
+  // skins for the full map's cells need the site's config
+  function masterPost(path, body) {
+    return fetch(CFG.master + "/" + path, { method: "POST", headers: { "Content-Type": "application/octet-stream", "x-client-version": String(CFG.clientVersion), "x-support-proto-version": CFG.supportProtoHeader }, body: body })
+      .then(function (r) { return r.json(); });
+  }
+  P.beforeFrame = []; P.underCells = [];

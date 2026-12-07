@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "agar.io Full Map + Zoom",
+  "version": "0.1.19",
+  "description": "Today's agar.io with only two things added: unlimited zoom out and the full map (Alt+M). Works next to other agar.io extensions.",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://agar.io/*",
+        "*://*.agar.io/*"
+      ],
+      "js": [
+        "maplus-lite.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
