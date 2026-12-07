@@ -199,7 +199,8 @@
         self._closeBox(1);
         // turned away at once: the server takes only so many connections from one IP. Cell 2 comes
         // before the full map's spectators: one of them makes room.
-        if (!box.openedAt || Date.now() - box.openedAt < 3000) fullmap.makeRoom();
+        // (only a connection the server shut before its 241: a refused login closes it after)
+        if (!t.ready && (!box.openedAt || Date.now() - box.openedAt < 3000)) fullmap.makeRoom();
         setTimeout(function () { if (state.socket === self && self.readyState === 1) multibox.attach(self); }, 3000);
       }
     };
@@ -1315,7 +1316,7 @@
         // again only took turns with our other connections, cell 2's too)
         // turned away at once (the server takes so many connections from one IP, and so many a
         // moment): again later and later (3, 6, 12… 60 s), not every 3 s against our other ones
-        var quick = !sp.openedAt || Date.now() - sp.openedAt < 3000;
+        var quick = !t.ready && (!sp.openedAt || Date.now() - sp.openedAt < 3000);
         fails[k] = quick ? (fails[k] || 0) + 1 : 0;
         var wait = quick ? Math.min(60000, 3000 * Math.pow(2, fails[k] - 1)) : 3000;
         setTimeout(function () { if (!specs[k] && sock === s) open(k, s); }, wait); // dropped: again in a moment

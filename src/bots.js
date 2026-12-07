@@ -699,6 +699,10 @@
         }
 
         moveTo(x, y) {
+            const now = Date.now(), gap = Math.max(40, Math.round(bots.length * 1000 / 600));
+            if (this._mvAt && now - this._mvAt < gap / 2) return;
+            if (this._mvAt && now - this._mvAt < gap * 4 && Math.abs(x - this._mvX) < 25 && Math.abs(y - this._mvY) < 25) return;
+            this._mvAt = now; this._mvX = x; this._mvY = y;
             const buf = new ArrayBuffer(13);
             const dv = new DataView(buf);
             dv.setUint8(0, 16);
@@ -1362,7 +1366,7 @@
                 let dv = null;
                 if (data instanceof ArrayBuffer) dv = new DataView(data);
                 else if (ArrayBuffer.isView(data)) dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-                if (!dv || dv.byteLength !== 5) return;
+                if (!dv || (dv.byteLength !== 5 && dv.byteLength !== 9)) return;
                 const op = dv.getUint8(0);
                 const val = dv.getUint32(1, true);
                 if (op === 254 && val > 0 && val < 1000) {
