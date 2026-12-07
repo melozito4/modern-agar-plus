@@ -29,7 +29,8 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 - **Bots**: `window.__maplusBots.mouse()` gives where the played cell is heading, relative to the map's
   centre, for bot scripts (ScarzBots) on their own connections. Only the core's socket becomes the
   script's (other scripts' sockets to a game server stay plain), and the script's extra sockets carry
-  `__scarz` so bot scripts that watch the page's sockets take cell 1's for the game.
+  `__scarz` so bot scripts that watch the page's sockets take cell 1's for the game. The adapted bots:
+  [melozito4/scarzbots-maplus](https://github.com/melozito4/scarzbots-maplus) (by Scarz).
 - **Auto-update** on every page load, like Late2016agar.
 
 ## Install
