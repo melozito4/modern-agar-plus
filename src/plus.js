@@ -1111,8 +1111,9 @@
         // exactly as it draws its own. Only a few pixels wide: ours (drawBig), round, no jelly, one
         // arc (the core's ~100 outline points a cell were most of its frame zoomed out). Few cells
         // are big on screen at once, so the core gets few.
+        // (the lite extension draws them all: P.fullmapOurs, the core keeps the site's quality)
         var px = c.size * 2 * zs;
-        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) {
+        if (P.fullmapOurs || (e.lay ? px < SMALL_OUT : px < SMALL_IN)) {
           var k = skinKey(e, c), pic = k ? skinPic(k) : null;
           e.pic = pic || null;
           e.lay = true; if (e.on) { e.on = false; hide(sid); }
@@ -1142,9 +1143,9 @@
     function noJelly() {
       var c = qHook();
       if (!c) return;
-      // (the lite extension rounds only the full map's cells itself: P.fullmapRound; the core keeps
-      // the site's quality, jelly on our cells)
-      var want = !!settings.fullmap && !P.fullmapRound;
+      // (the lite extension hands the core none of the full map's cells, P.fullmapOurs: the core
+      // keeps the site's quality, jelly on our cells)
+      var want = !!settings.fullmap && !P.fullmapOurs;
       if (want === forcedQ) return;
       forcedQ = want;
       try { c.__maplusSetQuality.call(c, want ? 4 : siteQ === null ? 1 : siteQ); } catch (e) {}

@@ -1947,8 +1947,9 @@
         // exactly as it draws its own. Only a few pixels wide: ours (drawBig), round, no jelly, one
         // arc (the core's ~100 outline points a cell were most of its frame zoomed out). Few cells
         // are big on screen at once, so the core gets few.
+        // (the lite extension draws them all: P.fullmapOurs, the core keeps the site's quality)
         var px = c.size * 2 * zs;
-        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) {
+        if (P.fullmapOurs || (e.lay ? px < SMALL_OUT : px < SMALL_IN)) {
           var k = skinKey(e, c), pic = k ? skinPic(k) : null;
           e.pic = pic || null;
           e.lay = true; if (e.on) { e.on = false; hide(sid); }
@@ -1978,9 +1979,9 @@
     function noJelly() {
       var c = qHook();
       if (!c) return;
-      // (the lite extension rounds only the full map's cells itself: P.fullmapRound; the core keeps
-      // the site's quality, jelly on our cells)
-      var want = !!settings.fullmap && !P.fullmapRound;
+      // (the lite extension hands the core none of the full map's cells, P.fullmapOurs: the core
+      // keeps the site's quality, jelly on our cells)
+      var want = !!settings.fullmap && !P.fullmapOurs;
       if (want === forcedQ) return;
       forcedQ = want;
       try { c.__maplusSetQuality.call(c, want ? 4 : siteQ === null ? 1 : siteQ); } catch (e) {}
@@ -2293,85 +2294,15 @@
     function frame(cb, t) {
       for (var i = 0; i < P.beforeFrame.length; i++) { try { P.beforeFrame[i](); } catch (er) {} }
       zoomFrame = true;
-      roundPrep(); inFrame = true;
-      try { cb(t); } finally { inFrame = false; if (pathBuf) pathBuf = false; zoomFrame = false; zoomRestore(); fps.frames++; }
+      try { cb(t); } finally { zoomFrame = false; zoomRestore(); fps.frames++; }
     }
 
-    // The full map's cells round, ours and everything our connection sees as the core draws them
-    // (its quality, its jelly). With the jelly, the full map's cells (from spectators a few ms
-    // apart) squashed each other (dents). The core draws a cell's border and inside as two paths of
-    // points (moveTo, lineTo…, fill): on the main canvas, during a frame, each such path is held
-    // until it's used; one that isn't a cell our connection has (the full map's) becomes the circle
-    // its points lie on (the centre from opposite points, the radius their median: a dent moves
-    // only a few), the others go on as they were.
-    P.fullmapRound = true;
-    var inFrame = false, roundOn = false, mainList = [], pathBuf = false, pn = 0, pClosed = false;
-    var bx = new Float64Array(2048), by = new Float64Array(2048), tx = new Float64Array(1024), ty = new Float64Array(1024);
-    function roundPrep() {
-      mainList.length = 0;
-      var s = state.socket, b = s && s.readyState === 1 ? s.boxes[0] : null;
-      roundOn = !!(settings.fullmap && b && zoom.canvas);
-      if (!roundOn) return;
-      var cells = b.world.cells;
-      for (var id in cells) { var c = cells[id]; if (c.size > 25) mainList.push(c); }
-    }
-    function pushPt(x, y) {
-      if (pn >= bx.length) { var nx = new Float64Array(bx.length * 2), ny = new Float64Array(bx.length * 2); nx.set(bx); ny.set(by); bx = nx; by = ny; }
-      bx[pn] = x; by[pn] = y; pn++;
-    }
-    function median(a, n) { var v = a.subarray(0, n); v.sort(); return n & 1 ? v[n >> 1] : (v[n / 2 - 1] + v[n / 2]) / 2; }
-    function fitCircle() {
-      var n = pn;
-      if (n > 3 && Math.abs(bx[n - 1] - bx[0]) + Math.abs(by[n - 1] - by[0]) < 1e-6) n--;
-      var h = n >> 1;
-      if (h < 8) return null;
-      if (h > tx.length) { tx = new Float64Array(h * 2); ty = new Float64Array(h * 2); }
-      for (var k = 0; k < h; k++) { tx[k] = (bx[k] + bx[k + h]) / 2; ty[k] = (by[k] + by[k + h]) / 2; }
-      var cx = median(tx, h), cy = median(ty, h);
-      if (n > tx.length) { tx = new Float64Array(n * 2); ty = new Float64Array(n * 2); }
-      var step = 0;
-      for (var i = 0; i < n; i++) { var dx = bx[i] - cx, dy = by[i] - cy; tx[i] = Math.sqrt(dx * dx + dy * dy); if (i) step += Math.abs(tx[i] - tx[i - 1]); }
-      var r = median(tx, n);
-      // a virus (its spikes: every other point out, then in) stays as the core draws it
-      if (step / n > r * 0.02) return null;
-      return { x: cx, y: cy, r: r };
-    }
-    function ours(c) {
-      var tol = c.r * 0.35 + 30;
-      for (var i = 0; i < mainList.length; i++) {
-        var m = mainList[i];
-        if (Math.abs(m.x - c.x) < tol && Math.abs(m.y - c.y) < tol && Math.abs(m.size - c.r) < tol) return true;
-      }
-      return false;
-    }
-    var PT = { mt: null, lt: null, cp: null, ac: null };
-    function flushPath(ctx) {
-      pathBuf = false;
-      if (pn >= 16) {
-        var c = fitCircle();
-        if (c && c.r > 0 && !ours(c)) { PT.ac.call(ctx, c.x, c.y, c.r, 0, 6.283185307179586); if (pClosed) PT.cp.call(ctx); return; }
-      }
-      PT.mt.call(ctx, bx[0], by[0]);
-      for (var i = 1; i < pn; i++) PT.lt.call(ctx, bx[i], by[i]);
-      if (pClosed) PT.cp.call(ctx);
-    }
-    function roundHooks(ctx) {
-      var mt = PT.mt = ctx.moveTo, lt = PT.lt = ctx.lineTo, cp = PT.cp = ctx.closePath, ac = PT.ac = ctx.arc, bp = ctx.beginPath;
-      ctx.moveTo = function (x, y) {
-        if (pathBuf) flushPath(ctx);
-        if (!inFrame || !roundOn) return mt.call(ctx, x, y);
-        pathBuf = true; pn = 0; pClosed = false; pushPt(x, y);
-      };
-      ctx.lineTo = function (x, y) { if (pathBuf) { pushPt(x, y); return; } return lt.call(ctx, x, y); };
-      ctx.closePath = function () { if (pathBuf) { pClosed = true; return; } return cp.call(ctx); };
-      ctx.beginPath = function () { pathBuf = false; return bp.call(ctx); };
-      ctx.arc = function () { if (pathBuf) flushPath(ctx); return ac.apply(ctx, arguments); };
-      ["fill", "stroke", "clip", "rect", "arcTo", "ellipse", "quadraticCurveTo", "bezierCurveTo", "isPointInPath"].forEach(function (k) {
-        var f = ctx[k];
-        if (typeof f !== "function") return;
-        ctx[k] = function () { if (pathBuf) flushPath(ctx); return f.apply(ctx, arguments); };
-      });
-    }
+    // The full map's cells are all drawn here (P.fullmapOurs: none handed to the core), round, no
+    // jelly: the core draws only what our own connection sees, at the site's quality (its jelly, its
+    // animations). Handed to the core, the full map's big cells were drawn at that quality too
+    // (Retina: jelly, dents between pieces from different spectators) and the core's physics ran on
+    // all of them.
+    P.fullmapOurs = true;
 
     // Unlimited zoom (Modern Agar Plus'): the core zooms out only to canvas width / 1920 and draws
     // only what that view holds. Its scale is a pair of f64 in its memory ([target scale, target
@@ -2487,7 +2418,7 @@
     };
     function hook(ctx, canvas) {
       ctx.__maplusLite = true;
-      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; roundHooks(ctx); }
+      if (canvas && canvas.id === "canvas" && !mainCtx) { mainCtx = ctx; zoom.canvas = canvas; }
       var sc = ctx.scale, tr = ctx.translate, fr = ctx.fillRect;
       var hasTr = false, trX = 0, trY = 0, afterScale = false;
       ctx.fillRect = function (x, y, w) {
