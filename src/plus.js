@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true, bots: false,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true, bots: false, autoZoom: false,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -1580,6 +1580,7 @@
     function zoomStep() {
       var now = performance.now(), dt = Math.min(0.1, (now - (zoomT || now)) / 1000);
       zoomT = now;
+      if (!settings.autoZoom) return; // (zoomStart: a fixed view, the wheel's)
       if (!settings.zoom) { zoom.goal = zoom.extra = 1; return; }
       var g = zoom.goal, x = zoom.extra;
       if (x === g) return;
@@ -1661,7 +1662,7 @@
         if (settings.zoom) { zoomAddr = scan(F, true); log("zoom: the core's scale lost, " + (zoomAddr ? "found again at " + zoomAddr[0] * 8 : "not found")); }
       }
       // found ahead of time (while playing), so the wheel's hand-over doesn't wait for it
-      if (!zoomAddr && settings.zoom) { zoomAddr = scan(F); if (zoomAddr) log("zoom: the core's scale at", zoomAddr[0] * 8); }
+      if (!zoomAddr && (settings.zoom || !settings.autoZoom)) { zoomAddr = scan(F); if (zoomAddr) log("zoom: the core's scale at", zoomAddr[0] * 8); }
       if (!zoomAddr) return;
       // the core's own zoom at its limit: its target scale didn't move a few frames after the wheel
       if (outCheck && fps.frames >= outCheck.frame) {
@@ -1670,6 +1671,19 @@
       }
       var e = zoomNow();
       zoom.natural = F[zoomAddr[1]];
+      // Auto zoom off (the default): the core zooms out on its own as a cell grows; here the view's
+      // scale stays where it is (zoom.view), and only the wheel moves it (zoom.viewGoal, reached
+      // smoothly). The core's own scale is put back by the factor between the two, every frame.
+      if (!settings.autoZoom) {
+        var nat = zoom.natural, now = performance.now(), dt = Math.min(0.1, (now - (zoom.viewT || now)) / 1000);
+        zoom.viewT = now;
+        if (!(zoom.view > 0)) zoom.view = zoom.viewGoal = nat;
+        if (zoom.view !== zoom.viewGoal) {
+          zoom.view += (zoom.viewGoal - zoom.view) * (1 - Math.exp(-dt * 12));
+          if (Math.abs(zoom.view - zoom.viewGoal) < zoom.viewGoal * 0.0005) zoom.view = zoom.viewGoal;
+        }
+        e = zoom.extra = zoom.goal = zoom.view / nat;
+      }
       if (e === 1) return;
       zoomNat = [F[zoomAddr[0]], F[zoomAddr[1]]];
       F[zoomAddr[0]] = zoomNat[0] * e; F[zoomAddr[1]] = zoomNat[1] * e;
@@ -1842,10 +1856,18 @@
     // the wheel: the site gives it to the core with core.playerZoom (body.onmousewheel)
     var pendingOut = null, pendingN = 0;
     function onWheel(ev) {
-      if (!settings.zoom || !mainCtx) return;
+      if (!mainCtx) return;
       var t = ev.target;
       if (t !== mainCtx.canvas && t !== document.body && t !== document.documentElement) return;
       var out = (ev.deltaY !== undefined ? ev.deltaY > 0 : ev.wheelDelta < 0);
+      // auto zoom off: the wheel is the only zoom (the core's own zoom isn't used)
+      if (!settings.autoZoom && zoomAddr && zoom.view > 0) {
+        ev.stopImmediatePropagation();
+        var lo = settings.zoom ? 0.01 : zoom.natural * 0.5;
+        zoom.viewGoal = Math.max(lo, Math.min(10, zoom.viewGoal * (out ? 0.9 : 1 / 0.9)));
+        return;
+      }
+      if (!settings.zoom) return;
       if (out) {
         if (zoom.goal < 1) { ev.stopImmediatePropagation(); zoom.goal = Math.max(0.03, zoom.goal * 0.9); return; }
         // the core's own zoom first; if it's at its limit, ours goes on from there
@@ -1998,7 +2020,9 @@
         '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
       h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). On public servers they find their frame first, and a server may drop connections when one IP has many."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
         '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span></div>";
-      h += '<div class="mp-row"><label title="ScarzBots (by Scarz): bots on their own connections to your server follow your played cell. Panel and keys (F mode, C feed, X split, V virus shield) only while on."><input type="checkbox" data-set="bots"' + (settings.bots ? " checked" : "") + "> Bots (ScarzBots)</label></div>";
+      h += '<div class="mp-row"><label title="ScarzBots (by Scarz): bots on their own connections to your server follow your played cell. Panel and keys (F mode, C feed, X split, V virus shield) only while on."><input type="checkbox" data-set="bots"' + (settings.bots ? " checked" : "") + "> Bots (ScarzBots)</label>" +
+        (window.__scarzBotsLoaded && !P.scarz ? '<span class="mp-small" style="color:#d33">the ScarzBots extension is running instead: remove it in chrome://extensions</span>' : "") + "</div>";
+      h += '<div class="mp-row"><label title="On: the game zooms out by itself as your cell grows (agar.io&#39;s own). Off: the view stays where the wheel puts it."><input type="checkbox" data-set="autoZoom"' + (settings.autoZoom ? " checked" : "") + "> Auto zoom</label></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";
@@ -2081,6 +2105,7 @@
       if (k === "fps") settings.fps = +el.value || 0;
       else settings[k] = !!el.checked;
       if (k === "zoom" && !settings.zoom) zoom.extra = zoom.goal = 1;
+      if (k === "autoZoom") { zoom.view = zoom.viewGoal = 0; zoom.extra = zoom.goal = 1; }
       saveSettings(); refresh();
     }
     window.addEventListener("keydown", function (e) {

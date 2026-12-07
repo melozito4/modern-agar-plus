@@ -47,6 +47,11 @@ rep("        hookWebSocket();\n",
   "            try { const u = window.__maplusBots && window.__maplusBots.server(); if (u) botConfig.agarServer = u; } catch (e) {}\n" +
   "        }, 500);\n");
 
+// following the mouse: from the start (ScarzBots only followed from 132 mass on and farmed food
+// until then: in today's game that's minutes, the bots "didn't follow"). Food is the AI mode's (F).
+rep("            if (this.followMouse) {\n                if ((bot.size * bot.size) / 100 >= 132) {",
+  "            if (this.followMouse) {\n                if (true) {");
+
 // debugging / the script: MAPlus.scarz = { config, bots }
 rep("    const bots = [];\n", "    const bots = [];\n    if (MP) MP.scarz = { config: botConfig, bots: bots };\n");
 

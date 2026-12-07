@@ -648,7 +648,7 @@
             }
 
             if (this.followMouse) {
-                if ((bot.size * bot.size) / 100 >= 132) {
+                if (true) {
                     this.fleeing = false;
                     const absolute = this.config.cordsAbsolute;
                     this.moveTo(cords.x + (absolute ? 0 : this.offsetX), cords.y + (absolute ? 0 : this.offsetY));
