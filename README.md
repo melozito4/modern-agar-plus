@@ -16,12 +16,20 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 - **FPS counter** and the script's version in the top-left corner; **uncapped FPS** (or 240 / 500 / vsync);
   **unlimited zoom out** (the background grid zooms with it).
 - **Full map**: 18 more connections spectate in free roam, each parked over its part of the map (3 x 6),
-  and hand the core the cells your own connections aren't sent: zoom out and the whole map is on screen.
-  Only cells near the screen go to the core. In parties a spectator's frame comes from the border; on
+  and show the cells your own connections aren't sent: zoom out and the whole map is on screen. Their cells
+  don't go to the core: they're drawn by the script (round, with skin, name and mass from cached images;
+  the food in one fill per colour), so the core's jelly no longer dents pieces that came from two
+  spectators, and the core doesn't work out ~100 outline points for each. In parties a spectator's frame comes from the border; on
   public servers (each connection's map mirrored and stretched) it's found from the food it sees in common
   with ours or with spectators already placed, like Late2016agar (turned on from the menu: ~15 s).
 - **Skins**: every cell keeps its player id, which today's core needs to show that player's skin.
 - **Grid** on or off (Settings); off leaves the plain background.
+- **Cell 2's skin**: the core paints every cell it has as ours with cell 1's skin; cell 2's cells are drawn
+  with the skin its server sends (or its account's), or none.
+- **Bots**: `window.__maplusBots.mouse()` gives where the played cell is heading, relative to the map's
+  centre, for bot scripts (ScarzBots) on their own connections. Only the core's socket becomes the
+  script's (other scripts' sockets to a game server stay plain), and the script's extra sockets carry
+  `__scarz` so bot scripts that watch the page's sockets take cell 1's for the game.
 - **Auto-update** on every page load, like Late2016agar.
 
 ## Install
