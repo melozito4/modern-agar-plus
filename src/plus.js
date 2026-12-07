@@ -1006,6 +1006,44 @@
       if (e) { big.delete(sid); if (e.on) hide(sid); }
       delete sp.shown[sid];
     }
+    // Skins of the cells drawn here: the site's list ("%name" -> picture, SkinBook; old free skins by
+    // name), each picture cut round once (then one drawImage a cell, no clip). A cell whose skin
+    // isn't one of those (animated, custom) or isn't loaded yet is the core's, drawn as it draws it.
+    var skinCut = {}, skinDec = typeof TextDecoder !== "undefined" ? new TextDecoder() : null, SKIN_PX = 128;
+    function skinKey(e, c) {
+      if (e.skinRef === c.skin && e.nameRef === c.name && e.skinReady === skins.ready) return e.skinKey;
+      e.skinRef = c.skin; e.nameRef = c.name; e.skinReady = skins.ready;
+      var k = "";
+      try {
+        if (c.skin && c.skin.length) k = skinDec.decode(c.skin);
+        else if (c.name && c.name.length && skins.ready) { var n = skinDec.decode(c.name).toLowerCase(); if (skins.book.free[n]) k = "free:" + n; }
+      } catch (err) {}
+      return (e.skinKey = k);
+    }
+    // a skin's round picture: null while it loads, false if there's none to have
+    function skinPic(k) {
+      var p = skinCut[k];
+      if (p !== undefined) return p;
+      if (!skins.ready) { loadSkins(); return null; }
+      var ent = k.indexOf("free:") === 0 ? skins.book.free[k.slice(5)] : skins.book.byName[k];
+      if (!ent || !ent.url || !skinDec) return (skinCut[k] = false);
+      skinCut[k] = null;
+      var img = new Image();
+      img.crossOrigin = "anonymous"; // (their server allows it: the page's canvas stays readable)
+      img.onload = function () {
+        try {
+          var cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(SKIN_PX, SKIN_PX) : document.createElement("canvas");
+          cv.width = cv.height = SKIN_PX;
+          var x = cv.getContext("2d"), h = SKIN_PX / 2;
+          x.beginPath(); x.arc(h, h, h, 0, Math.PI * 2); x.clip();
+          x.drawImage(img, 0, 0, SKIN_PX, SKIN_PX);
+          skinCut[k] = cv;
+        } catch (err) { skinCut[k] = false; }
+      };
+      img.onerror = function () { skinCut[k] = false; };
+      img.src = ent.url;
+      return null;
+    }
     function verify() {
       if (!big.size) return;
       var now = performance.now();
@@ -1027,8 +1065,9 @@
           }
         }
         if (dup) { e.lay = false; if (e.on) { e.on = false; hide(sid); } return; }
-        var px = c.size * 2 * zs;
-        if (e.lay ? px < SMALL_OUT : px < SMALL_IN) { e.lay = true; if (e.on) { e.on = false; hide(sid); } }
+        var px = c.size * 2 * zs, k = skinKey(e, c), pic = k ? skinPic(k) : null;
+        e.pic = pic || null;
+        if ((e.lay ? px < SMALL_OUT : px < SMALL_IN) && (!k || pic)) { e.lay = true; if (e.on) { e.on = false; hide(sid); } }
         else { e.lay = false; if (!e.on) { e.on = true; show(sid, c, true); } }
         var k = gx * 100000 + gy, L = vGrid.get(k);
         if (L) L.push(e); else vGrid.set(k, [e]);
@@ -1061,6 +1100,7 @@
         var edge = Math.max(r * ((c.flags & 1) ? 0.12 : 0.06), 1 / zs); // the darker border (a virus' thicker)
         ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
         if (r * zs > 2) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, Math.max(0, r - edge), 0, TAU); CRC2.fill.call(ctx); }
+        if (e.pic && r * zs > 3) { var ri = Math.max(0, r - edge); CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
       }
       CRC2.restore.call(ctx);
     }
@@ -1211,6 +1251,7 @@
     function start(s) {
       stop();
       sock = s; border = s.coreBorder;
+      loadSkins(); // (the skins of the cells drawn by us)
       for (var k = 0; k < COLS * ROWS; k++) (function (k) { setTimeout(function () { open(k, s); }, k * 150); })(k);
       // cells that don't move (food) aren't in updates: every 50 ms each spectator checks all of its
       // cells again (our views and the screen move over them)
@@ -1599,7 +1640,9 @@
       if (di) ctx.drawImage = function (img, a, b, w) {
         if (worldDepth >= 0 && ctx === mainCtx) {
           var n = arguments.length, dw = n >= 9 ? arguments[7] : n >= 5 ? w : -1;
-          if (dw >= 0 && dw * zoom.s < 10) return;
+          // (the canvas' own scale decides: some are drawn in screen space, 36 px at scale 1, and the
+          // map's scale alone hid those. Asked only when the map's says it may be tiny)
+          if (dw >= 0 && dw * zoom.s < 10 && Math.abs(dw * ctx.getTransform().a) < 10) return;
         }
         return di.apply(ctx, arguments);
       };
