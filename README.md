@@ -14,7 +14,8 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 - **Server list** in place of the ad under the Play box: every server of your region and mode (found by
   asking `v4/findServer` a few times), the top 3 of each, click one to play there.
 - **FPS counter** and the script's version in the top-left corner; **uncapped FPS** (or 240 / 500 / vsync);
-  **unlimited zoom out** (the background grid zooms with it).
+  **unlimited zoom out** (the background grid zooms with it). **No auto zoom** by default: the view stays
+  where the wheel puts it as your cell grows or splits (Settings → *Auto zoom* brings the game's own back).
 - **Full map**: 18 more connections spectate in free roam, each parked over its part of the map (3 x 6),
   and show the cells your own connections aren't sent: zoom out and the whole map is on screen. Their cells
   don't go to the core: they're drawn by the script (round, with skin, name and mass from cached images;
@@ -97,7 +98,9 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
 - The camera follows both cells (the core centres on all of its own cells): with the cells far apart,
   zoom out.
 - Public servers close connections when one IP has many (code 1006); multibox only adds one, the full map
-  18 (2 + 18 in all): on a public server it may get your connections dropped.
+  18 (2 + 18 in all): on a public server it may get your connections dropped. Party servers took 18 from
+  one IP in a test (cells 1 and 2 and 16 spectators): spectators the server turns away try again later and
+  later (3 s up to 60 s), and cell 2 comes first (a spectator leaves to make room). Bots count too.
 - Full map turned on mid-game on a public server: the spectators need our cells to see enough food to find
   their frame (a tiny cell sees ~15): it can take a while.
 - Unlimited zoom depends on finding the core's scale in its memory: after a core update that changes its
