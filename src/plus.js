@@ -1026,6 +1026,8 @@
       if (p !== undefined) return p;
       if (!skins.ready) { loadSkins(); return null; }
       var ent = k.indexOf("free:") === 0 ? skins.book.free[k.slice(5)] : skins.book.byName[k];
+      // a skin made by a player (%custom_…): its picture is on the custom skins' server
+      if (!ent && /^%custom_/.test(k)) ent = { url: CUSTOM_SKINS + "skin_" + k.slice(1) + ".png" };
       if (!ent || !ent.url || !skinDec) return (skinCut[k] = false);
       skinCut[k] = null;
       var img = new Image();
@@ -1044,6 +1046,7 @@
       img.src = ent.url;
       return null;
     }
+    P.skinPic = skinPic;
     function verify() {
       if (!big.size) return;
       var now = performance.now();
@@ -1065,18 +1068,47 @@
           }
         }
         if (dup) { e.lay = false; if (e.on) { e.on = false; hide(sid); } return; }
-        var px = c.size * 2 * zs, k = skinKey(e, c), pic = k ? skinPic(k) : null;
+        // every spectator cell is drawn by us (drawBig), whatever its size: in the core, pieces of one
+        // player that came from two spectators (their ticks a few ms apart) were pushed into each
+        // other by its jelly (dents, cut-off cells), and each cost it ~100 outline points
+        var k = skinKey(e, c), pic = k ? skinPic(k) : null;
         e.pic = pic || null;
-        if ((e.lay ? px < SMALL_OUT : px < SMALL_IN) && (!k || pic)) { e.lay = true; if (e.on) { e.on = false; hide(sid); } }
-        else { e.lay = false; if (!e.on) { e.on = true; show(sid, c, true); } }
-        var k = gx * 100000 + gy, L = vGrid.get(k);
-        if (L) L.push(e); else vGrid.set(k, [e]);
+        e.lay = true; if (e.on) { e.on = false; hide(sid); }
+        var gk = gx * 100000 + gy, L = vGrid.get(gk);
+        if (L) L.push(e); else vGrid.set(gk, [e]);
       });
     }
     (P.beforeFrame = P.beforeFrame || []).push(function () { verify(); flush(); });
     // where a cell is now: between its last two updates (the core moves its cells smoothly; a
     // spectator's come 25 times a second)
     var bigArr = [];
+    // names and mass: each text made once into a small canvas (white, black outline), then one
+    // drawImage a cell (fillText + strokeText a cell a frame was the core's most expensive part)
+    var sprites = new Map(), SPR_PX = 64;
+    function sprite(str) {
+      var sp = sprites.get(str);
+      if (sp) return sp;
+      if (sprites.size > 3000) sprites.clear();
+      var cv = document.createElement("canvas"), x = cv.getContext("2d"), font = "bold " + SPR_PX + "px Ubuntu, Arial, sans-serif";
+      x.font = font;
+      var w = Math.ceil(x.measureText(str).width) + 12;
+      cv.width = Math.max(1, w); cv.height = SPR_PX + 16;
+      x.font = font; x.textAlign = "center"; x.textBaseline = "middle";
+      x.lineWidth = 8; x.strokeStyle = "#000"; x.lineJoin = "round"; x.fillStyle = "#fff";
+      x.strokeText(str, cv.width / 2, cv.height / 2); x.fillText(str, cv.width / 2, cv.height / 2);
+      sprites.set(str, cv);
+      return cv;
+    }
+    function nameOfCell(e, c) {
+      if (e.nameRef2 === c.name) return e.nameStr;
+      e.nameRef2 = c.name; e.nameStr = "";
+      try { if (c.name && c.name.length && skinDec) e.nameStr = skinDec.decode(c.name); } catch (err) {}
+      return e.nameStr;
+    }
+    function drawLabel(ctx, str, x, y, h) {
+      var sp = sprite(str), w = sp.width / sp.height * h;
+      CRC2.drawImage.call(ctx, sp, x - w / 2, y - h / 2, w, h);
+    }
     function drawBig(ctx) {
       if (!CRC2 || !big.size) return;
       bigArr.length = 0;
@@ -1101,6 +1133,11 @@
         ctx.fillStyle = e.dark; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, r, 0, TAU); CRC2.fill.call(ctx);
         if (r * zs > 2) { ctx.fillStyle = e.col; CRC2.beginPath.call(ctx); CRC2.arc.call(ctx, x, y, Math.max(0, r - edge), 0, TAU); CRC2.fill.call(ctx); }
         if (e.pic && r * zs > 3) { var ri = Math.max(0, r - edge); CRC2.drawImage.call(ctx, e.pic, x - ri, y - ri, ri * 2, ri * 2); }
+        if (r * zs > 12 && !(c.flags & 1)) {
+          var nm = nameOfCell(e, c), th = Math.max(r * 0.34, 9 / zs), showMass = r >= 40 && r * zs > 22;
+          if (nm) drawLabel(ctx, nm, x, showMass ? y - th * 0.15 : y, th);
+          if (showMass) drawLabel(ctx, String(Math.floor(r * r / 100)), x, y + th * (nm ? 0.75 : 0), th * 0.62);
+        }
       }
       CRC2.restore.call(ctx);
     }
@@ -1442,7 +1479,7 @@
     // next try waits a millisecond (a MessageChannel loop would spin a CPU core for nothing).
     function frame(cb, t) {
       drew = false;
-      ring.targets = settings.ring ? ringTargets() : null;
+      ring.targets = ringTargets();
       ring.matched = 0;
       ringHooks(!!ring.targets);
       for (var hi = 0; hi < P.beforeFrame.length; hi++) { try { P.beforeFrame[hi](); } catch (er) {} }
@@ -1612,12 +1649,25 @@
       zoomSet = false;
       if (F) { F[at[0]] = zoomNat[0]; F[at[1]] = zoomNat[1]; }
     }
+    // The cells the canvas hooks look for, with two cells: the played one's (pink ring) and cell 2's.
+    // The core paints every cell it has as ours with the skin of the site's account (cell 1's): a
+    // cell of cell 2 gets its own skin instead (the one its server sends, or its account's), or none.
+    var latin = function (b) { var t = ""; for (var i = 0; i < b.length; i++) t += String.fromCharCode(b[i]); return t; };
     function ringTargets() {
       var s = state.socket;
       if (!s || s.readyState !== 1 || !s.boxes[1] || !s.boxes[0]) return null;
-      var box = s.boxes[s.active]; if (!box || box.cal) return null;
       var out = [];
-      box.own().forEach(function (id) { var c = box.world.cells[id]; if (c) out.push({ x: c.x, y: c.y, r: c.size }); });
+      s.boxes.forEach(function (box) {
+        if (!box || box.cal) return;
+        var ringIt = settings.ring && box.idx === s.active, two = box.idx === 1;
+        if (!ringIt && !two) return;
+        var u2 = two ? multibox.user2() : null, acc = u2 && u2.skin && u2.skin !== "skin_empty" ? "%" + u2.skin.replace(/^skin_/, "") : null;
+        box.own().forEach(function (id) {
+          var c = box.world.cells[id]; if (!c) return;
+          var sk = two ? (c.skin && c.skin.length ? latin(c.skin) : acc) : null;
+          out.push({ x: c.x, y: c.y, r: c.size, ring: ringIt, two: two, skin: sk });
+        });
+      });
       return out.length ? out : null;
     }
     var getContext = boot.getContext;
@@ -1633,11 +1683,17 @@
         return fr.apply(ctx, arguments);
       };
       // (the last translate as two numbers: an array per call was garbage for every cell drawn)
-      var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1, worldDepth = -1;
+      var hasTr = false, trX = 0, trY = 0, afterScale = false, depth = 0, minX, maxX, minY, maxY, npts = 0, fills = [0], ringDepth = -1, worldDepth = -1, skinDepth = -1, skinImg = null;
       // Skins of cells only a few pixels wide on screen aren't drawn: nothing of them can be seen
       // there, and each is a clip and an image scaled down (the full map zoomed out: hundreds a
       // frame, ~3-5 ms of the core's frame). Only the world's (the HUD's images are left alone).
       if (di) ctx.drawImage = function (img, a, b, w) {
+        // a cell of cell 2: its own skin in place of the one the core gives all of ours, or none
+        if (skinDepth >= 0 && depth >= skinDepth && ctx === mainCtx) {
+          var m = arguments.length;
+          if (!skinImg || (m !== 5 && m !== 9)) return;
+          return m === 9 ? di.call(ctx, skinImg, arguments[5], arguments[6], arguments[7], arguments[8]) : di.call(ctx, skinImg, a, b, w, arguments[4]);
+        }
         if (worldDepth >= 0 && ctx === mainCtx) {
           var n = arguments.length, dw = n >= 9 ? arguments[7] : n >= 5 ? w : -1;
           // (the canvas' own scale decides: some are drawn in screen space, 36 px at scale 1, and the
@@ -1670,6 +1726,7 @@
         var r = rs.call(ctx);
         depth--;
         if (ringDepth >= 0 && depth < ringDepth) ringDepth = -1;
+        if (skinDepth >= 0 && depth < skinDepth) { skinDepth = -1; skinImg = null; }
         if (worldDepth >= 0 && depth < worldDepth) worldDepth = -1;
         return r;
       };
@@ -1691,7 +1748,7 @@
       var ringOn = false;
       hooked.push(function (on) {
         if (on === ringOn) return;
-        ringOn = on; ringDepth = -1; npts = 0;
+        ringOn = on; ringDepth = skinDepth = -1; skinImg = null; npts = 0;
         for (var k in RH) { if (on) ctx[k] = RH[k]; else delete ctx[k]; }
       });
       // The core draws a cell inside save()/restore(): first its border (the outer polygon, or circle
@@ -1699,7 +1756,7 @@
       // inside. The played cell's border is drawn pink, thicker.
       RH.fill = function () {
         var T = ring.targets, first = (fills[depth] = (fills[depth] || 0) + 1) === 1;
-        if (!T || !first || npts < 2 || ringDepth >= 0) return fl.apply(ctx, arguments);
+        if (!T || !first || npts < 2 || ringDepth >= 0 || skinDepth >= 0) return fl.apply(ctx, arguments);
         var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, r = (maxX - minX) / 2, hit = null, hd = Infinity;
         for (var i = 0; i < T.length; i++) {
           var c = T[i], d = Math.abs(cx - c.x) + Math.abs(cy - c.y);
@@ -1707,6 +1764,8 @@
           if (d < hd) { hd = d; hit = c; }
         }
         if (!hit) return fl.apply(ctx, arguments);
+        if (hit.two) { skinDepth = depth; skinImg = hit.skin && P.skinPic ? P.skinPic(hit.skin) || null : null; }
+        if (!hit.ring) return fl.apply(ctx, arguments);
         ring.matched++; ringDepth = depth;
         ctx.fillStyle = PINK;
         var res = fl.apply(ctx, arguments);
