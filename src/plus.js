@@ -1386,6 +1386,47 @@
     mode: function () { return state.mode; }
   };
 
+  // ---------------------------------------------------------------- bottom ad's space
+  // The site keeps the bottom 90 px for an ad (#canvas height: 100% - --bottom-banner-height). With
+  // the ad blocked (or not there) that was a black bar: the game goes down to the bottom then.
+  (function () {
+    var css = null;
+    function adShown() {
+      var el = document.getElementById("agar-io_970x90");
+      if (!el) return false;
+      var r = el.getBoundingClientRect();
+      return r.height > 20 && r.width > 100 && getComputedStyle(el).visibility !== "hidden";
+    }
+    setInterval(function () {
+      if (!document.head) return;
+      var free = !adShown();
+      if (free && !css) {
+        css = document.createElement("style");
+        css.textContent = "html{--bottom-banner-height:0px!important}";
+        document.head.appendChild(css);
+        window.dispatchEvent(new Event("resize")); // the core sizes its canvas again
+      } else if (!free && css) { css.remove(); css = null; window.dispatchEvent(new Event("resize")); }
+    }, 1000);
+  })();
+
+  // ---------------------------------------------------------------- bots: loaded when turned on
+  // src/bots.js comes with this script's files; a loader from before v0.1.16 only brings proto.js and
+  // plus.js, so with Bots on and no bots in the page, this release's bots.js is fetched.
+  (function () {
+    var loading = false;
+    setInterval(function () {
+      if (!settings.bots || window.__scarzBotsLoaded || loading) return;
+      loading = true;
+      fetch("https://cdn.jsdelivr.net/gh/melozito4/modern-agar-plus@v" + CFG.version + "/src/bots.js")
+        .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+        .then(function (code) {
+          if (window.__scarzBotsLoaded || code.toLowerCase().indexOf("</" + "script") >= 0) return;
+          var el = document.createElement("script"); el.textContent = code; document.head.appendChild(el); el.remove();
+        })
+        .catch(function (e) { warn("bots not loaded", e); setTimeout(function () { loading = false; }, 10000); });
+    }, 1000);
+  })();
+
   // ---------------------------------------------------------------- server list
   var servers = P.servers = (function () {
     var list = [], key = "", scanning = false, probeQ = [], probing = false, note = "";
