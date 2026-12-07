@@ -182,6 +182,7 @@
     if (idx !== 0) ws.__scarz = true; // (bots: see P.bots)
     ws.binaryType = "arraybuffer";
     ws.onopen = function () {
+      box.openedAt = Date.now();
       Translator.handshake().forEach(function (p) { ws.send(p); });
       if (idx === 0 && self.readyState === 0) { self.readyState = 1; self._fire("open", { type: "open" }); multibox.attach(self); }
     };
@@ -196,6 +197,9 @@
         self._shut(e.code, e.reason, e.wasClean);
       } else {
         self._closeBox(1);
+        // turned away at once: the server takes only so many connections from one IP. Cell 2 comes
+        // before the full map's spectators: one of them makes room.
+        if (!box.openedAt || Date.now() - box.openedAt < 3000) fullmap.makeRoom();
         setTimeout(function () { if (state.socket === self && self.readyState === 1) multibox.attach(self); }, 3000);
       }
     };
@@ -1204,8 +1208,32 @@
       a[0] = 16; dv.setInt32(1, Math.round(x), true); dv.setInt32(5, Math.round(y), true);
       return a;
     }
+    // parts of the map left without a spectator (the server's connection limit): tried again later
+    var resting = {};
+    function rest(k, s) {
+      resting[k] = Date.now();
+      log("full map: spectator", k + 1, "turned away (too many connections from this IP): its part waits 2 min");
+      setTimeout(function () { if (resting[k] && sock === s) { delete resting[k]; if (!specs[k]) open(k, s); } }, 120000);
+    }
+    // room for one of our own connections: the spectator farthest from the view goes (and rests)
+    function makeRoom() {
+      if (!sock || !specs.some(function (sp) { return sp; })) return;
+      var v = coreView(), R = mapRect(), best = -1, bestD = -1;
+      specs.forEach(function (sp, k) {
+        if (!sp) return;
+        var t = R ? tileRect(R, k) : null, d = v && t ? Math.abs((t[0] + t[2]) / 2 - v.x) + Math.abs((t[1] + t[3]) / 2 - v.y) : k;
+        if (d > bestD) { bestD = d; best = k; }
+      });
+      if (best < 0) return;
+      var sp = specs[best];
+      specs[best] = null;
+      clearInterval(sp.timer); removeAll(sp);
+      sp.ws.onclose = sp.ws.onmessage = null;
+      try { sp.ws.close(); } catch (e) {}
+      rest(best, sock);
+    }
     function open(k, s) {
-      if (!active() || sock !== s || state.socket !== s || s.readyState !== 1 || !border) return;
+      if (!active() || sock !== s || state.socket !== s || s.readyState !== 1 || !border || resting[k]) return;
       var t = new Translator(state.endpoint), w = new World();
       var party = s.isParty() && !P.fullmapCalibrate; // (tests: a party found like a public server)
       var sp = { k: k, t: t, w: w, ws: null, sids: {}, shown: {}, held: {}, timer: null, cam: null, cal: null, roam: false };
@@ -1257,7 +1285,7 @@
       var ws = sp.ws = new RealWS("wss://" + state.endpoint + (party ? "?party_id=" + encodeURIComponent(state.party) : ""));
       ws.__scarz = true; // (bots: not the game's socket)
       ws.binaryType = "arraybuffer";
-      ws.onopen = function () { Translator.handshake().forEach(function (p) { ws.send(p); }); };
+      ws.onopen = function () { sp.openedAt = Date.now(); Translator.handshake().forEach(function (p) { ws.send(p); }); };
       ws.onmessage = function (e) {
         var out;
         try { out = t.fromServer(e.data); } catch (err) { return; }
@@ -1282,6 +1310,10 @@
         removeAll(sp);
         if (specs[k] !== sp) return;
         specs[k] = null;
+        // turned away at once (the server's limit of connections from one IP, the bots' and ours
+        // together): this part of the map goes without a spectator for a while (trying again and
+        // again only took turns with our other connections, cell 2's too)
+        if (!sp.openedAt || Date.now() - sp.openedAt < 3000) { rest(k, s); return; }
         setTimeout(function () { if (!specs[k] && sock === s) open(k, s); }, 3000); // dropped: again in a moment
       };
       specs[k] = sp;
@@ -1303,6 +1335,7 @@
     }
     function stop() {
       clearInterval(sweepTimer); sweepTimer = null;
+      resting = {};
       var old = specs; specs = [];
       old.forEach(function (sp) {
         if (!sp) return;
@@ -1325,7 +1358,7 @@
     // the core was cleared: what the spectators showed is gone
     function onCoreReset() { pendRec.clear(); pendGone.clear(); big.clear(); specs.forEach(function (sp) { if (sp) { sp.shown = {}; sp.held = {}; } }); }
     function set(on) { settings.fullmap = !!on; saveSettings(); ui.refresh(); }
-    return { active: active, set: set, stop: stop, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS, shownList: shownList, foodCount: function () { return layer.size; },
+    return { active: active, set: set, stop: stop, makeRoom: makeRoom, resting: function () { return Object.keys(resting).length; }, onCoreReset: onCoreReset, onBoxCells: onBoxCells, syncAround: syncAround, COLS: COLS, ROWS: ROWS, shownList: shownList, foodCount: function () { return layer.size; },
       candidates: function () { var n = 0, on = 0, lay = 0; big.forEach(function (e) { n++; if (e.on) on++; if (e.lay) lay++; }); return { candidates: n, core: on, drawnByUs: lay, hiddenCopies: n - on - lay }; },
       pending: function () { return specs.filter(function (sp) { return sp && sp.cal && sp.t.border; }); },
       framedWorlds: function () { return specs.filter(function (sp) { return sp && !sp.cal; }).map(function (sp) { return sp.w; }); },
