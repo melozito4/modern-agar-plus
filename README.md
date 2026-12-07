@@ -26,8 +26,14 @@ what [Late2016agar](https://github.com/melozito4/late2016agar) gives the 2016 cl
 - **Grid** on or off (Settings); off leaves the plain background.
 - **Cell 2's skin**: the core paints every cell it has as ours with cell 1's skin; cell 2's cells are drawn
   with the skin its server sends (or its account's), or none.
-- **Bots**: `window.__maplusBots.mouse()` gives where the played cell is heading, relative to the map's
-  centre, for bot scripts (ScarzBots) on their own connections. Only the core's socket becomes the
+- **Bots** (Settings → *Bots (ScarzBots)*): ScarzBots by Scarz, built in (`src/bots.js`, made from the
+  extension by `tools/make-bots.js`; published with Scarz's permission). Its panel appears while the
+  setting is on: Start sends bots on their own connections to your server (and party), following your
+  played cell; keys F (mode: follow / AI), C (feed), X (split), V (virus shield). In parties they follow
+  exactly; on public servers each connection's map is mirrored, so they may head the wrong way. Bots are
+  against agar.io's terms: your own risk. Without the setting, nothing of it runs.
+  `window.__maplusBots.mouse()` gives where the played cell is heading, relative to the map's
+  centre, for bot scripts on their own connections. Only the core's socket becomes the
   script's (other scripts' sockets to a game server stay plain), and the script's extra sockets carry
   `__scarz` so bot scripts that watch the page's sockets take cell 1's for the game. The adapted bots:
   [melozito4/scarzbots-maplus](https://github.com/melozito4/scarzbots-maplus) (by Scarz).
@@ -105,3 +111,15 @@ core (wasm)  <->  GameSocket + CoreLink (our 241, our key)  <->  cell 1 / cell 2
 Bump `version` in `package.json` and `CFG.version` in `src/proto.js` (a test checks they match), set the
 tag in `userscript/config.json`, `npm test`, `node tools/build.js`, commit on `test`, then
 `git checkout main && git merge --ff-only test && git tag vX.Y.Z && git push origin main test vX.Y.Z`.
+
+## Permission (ScarzBots)
+
+`src/bots.js` is ScarzBots by Scarz (<https://www.youtube.com/@Scarzbro>), changed for this script and
+published with the author's permission:
+
+> Autorizo-te a utilizar o meu código, bem como a publicá-lo, modificá-lo, adaptá-lo e distribuí-lo
+> livremente, da forma que entenderes. O código está disponibilizado publicamente no meu canal de
+> YouTube, pelo que podes utilizá-lo nos teus projetos, incluindo alterações ao código original, sem
+> necessidade de pedir autorização adicional para cada utilização.
+>
+> — Scarz
