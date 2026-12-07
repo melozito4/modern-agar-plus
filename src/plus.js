@@ -32,7 +32,7 @@
   // Own keys only (maplus_*): nothing of agar.io's own storage is touched.
   var KEY = "maplus_settings", UNCAPPED = 100000;
   var settings = P.settings = {
-    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true,
+    multibox: false, account2: "guest", zoom: true, fps: UNCAPPED, ring: true, fullmap: false, grid: true, bots: false,
     keys: { macro: "KeyE", double: "KeyR", quad: "KeyT", swap: "Tab", respawn: "KeyZ" }
   };
   try {
@@ -1957,6 +1957,7 @@
         '<label><input type="checkbox" data-set="grid"' + (settings.grid ? " checked" : "") + "> Grid</label></div>";
       h += '<div class="mp-row"><label title="18 spectators show the rest of the map (zoom out to see it). On public servers they find their frame first, and a server may drop connections when one IP has many."><input type="checkbox" data-set="fullmap"' + (settings.fullmap ? " checked" : "") + "> Full map</label>" +
         '<span class="mp-small">' + (!settings.fullmap ? "18 more connections" : fullmap.count() + "/" + fullmap.COLS * fullmap.ROWS + " spectators" + (fullmap.pending().length ? ", " + fullmap.pending().length + " finding their frame" : "")) + "</span></div>";
+      h += '<div class="mp-row"><label title="ScarzBots (by Scarz): bots on their own connections to your server follow your played cell. Panel and keys (F mode, C feed, X split, V virus shield) only while on."><input type="checkbox" data-set="bots"' + (settings.bots ? " checked" : "") + "> Bots (ScarzBots)</label></div>";
       h += '<div class="mp-row"><select data-set="fps">' + [["0", "FPS: screen (vsync)"], ["240", "FPS: 240"], ["500", "FPS: 500"], [String(UNCAPPED), "FPS: uncapped"]].map(function (o) {
         return '<option value="' + o[0] + '"' + (String(settings.fps) === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
       }).join("") + "</select></div>";

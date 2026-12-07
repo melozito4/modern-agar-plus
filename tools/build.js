@@ -10,7 +10,7 @@ const root = path.join(__dirname, "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const cfg = JSON.parse(fs.readFileSync(path.join(root, "userscript", "config.json"), "utf8"));
 const read = (f) => fs.readFileSync(path.join(root, "src", f), "utf8");
-const boot = read("boot.js"), main = read("proto.js") + "\n" + read("plus.js");
+const boot = read("boot.js"), main = read("proto.js") + "\n" + read("plus.js") + "\n" + read("bots.js");
 for (const [n, t] of [["boot", boot], ["main", main]]) if (/<\/script/i.test(t)) throw new Error(n + " must not contain </script");
 if (!/^https:\/\/cdn\.jsdelivr\.net\/gh\/melozito4\/modern-agar-plus@v[0-9.]+\/src\/$/.test(cfg.assets)) throw new Error("config.json: bad assets " + cfg.assets);
 if (cfg.assets.indexOf("@v" + pkg.version + "/") < 0) console.warn(`note: config.json names ${cfg.assets}, package.json is ${pkg.version}`);
@@ -81,8 +81,9 @@ const body = `
   latestConfig().then(function (j) {
     var a = j && j.assets;
     if (!a || a === ASSETS || !ASSETS_RE.test(a)) return null;
-    return within(4000, Promise.all([text(a + "proto.js"), text(a + "plus.js")])).then(function (v) {
-      var code = v[0] + "\\n" + v[1];
+    // (bots.js: from v0.1.16 on; an older release has none)
+    return within(4000, Promise.all([text(a + "proto.js"), text(a + "plus.js"), text(a + "bots.js").catch(function () { return ""; })])).then(function (v) {
+      var code = v[0] + "\\n" + v[1] + "\\n" + v[2];
       if (code.toLowerCase().indexOf("</" + "script") >= 0) throw new Error("bad files");
       return code;
     });
