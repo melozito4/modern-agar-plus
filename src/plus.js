@@ -933,8 +933,35 @@
     var layer = new Map(), layerDirty = false, layerPaths = null, layerRects = null, builtAt = 0;
     var CRC2 = window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype;
     function isFood(c) { return c.size <= 25 && !(c.flags & 0x21) && !c.pid && !(c.name && c.name.length); }
+    // One colour per pellet for every connection: public servers give each connection its own
+    // colours (players and food), so the same pellet changed colour as it went from a spectator's
+    // part of the map to our view. The first connection to see a pellet gives its colour, the
+    // others take it (found by its place: frames are a unit or two apart). P.canonFood: also for
+    // the game's own connection (the lite extension recolours what the core gets).
+    var foodReg = new Map(), foodRegN = 0, foodRegFor = null, FG = 64;
+    function canonFood(x, y, size, rgb) {
+      if (foodRegFor !== state.socket) { foodReg.clear(); foodRegN = 0; foodRegFor = state.socket; }
+      var gx = Math.floor(x / FG), gy = Math.floor(y / FG);
+      for (var a = gx - 1; a <= gx + 1; a++) for (var b = gy - 1; b <= gy + 1; b++) {
+        var l = foodReg.get(a * 100000 + b); if (!l) continue;
+        for (var i = 0; i < l.length; i++) { var f = l[i]; if (Math.abs(f.x - x) <= 4 && Math.abs(f.y - y) <= 4 && Math.abs(f.size - size) <= 2) return f.rgb; }
+      }
+      if (foodRegN > 60000) { foodReg.clear(); foodRegN = 0; }
+      var k = gx * 100000 + gy, L = foodReg.get(k), e = { x: x, y: y, size: size, rgb: rgb };
+      if (L) L.push(e); else foodReg.set(k, [e]);
+      foodRegN++;
+      return rgb;
+    }
+    P.canonFood = canonFood;
+    function canonCell(c) {
+      if (!c.rgb || c._canonOf === c.rgb) return;
+      var cr = canonFood(c.x, c.y, c.size, c.rgb);
+      c._canonOf = cr;
+      if (cr !== c.rgb) { c.rgb = cr; c._fc = null; }
+    }
+    // (rounded to 4 steps a channel for the batches: not something the eye tells apart)
     function foodColor(c) {
-      var r = c.rgb, q = function (v) { v = Math.min(255, Math.round(v / 17) * 17); return (v < 16 ? "0" : "") + v.toString(16); };
+      var r = c.rgb, q = function (v) { v = Math.min(255, Math.round(v / 4) * 4); return (v < 16 ? "0" : "") + v.toString(16); };
       return r ? "#" + q(r[0]) + q(r[1]) + q(r[2]) : "#888888";
     }
     function layerSet(sid, c) { if (layer.get(sid) !== c) { layer.set(sid, c); layerDirty = true; } }
@@ -1187,6 +1214,7 @@
       var sid = sp.sids[id];
       if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
       if (isFood(c)) { // the food layer's (the whole tile: it costs nothing off screen)
+        canonCell(c);
         if (sp.shown[sid]) uncand(sp, sid);
         if (inRect(X.tile, c.x, c.y) && !seenByUs(X, c)) layerSet(sid, c); else layerDel(sid);
         return;

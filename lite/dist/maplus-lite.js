@@ -1337,7 +1337,7 @@
     };
     state.socket = sock; state.endpoint = bareEndpoint(url); state.party = partyOf(url); state.pidColors = {};
     state.mode = state.party ? ":party" : state.mode === ":party" ? null : state.mode;
-    ws.addEventListener("message", function (e) {
+    addEL.call(ws, "message", function (e) { // (as the server sent it, not recoloured)
       if (tap.injecting) return; // (ours, for the core)
       var out;
       try { out = t.fromServer(e.data); } catch (err) { return; }
@@ -1385,6 +1385,100 @@
       }
     }
     return protoSend.apply(ws, args);
+  }
+  // What the server sends the core, with the colours every connection shares (see P.canonFood and
+  // sharedColor): public servers give each connection its own colours for players and food, and
+  // the full map's cells (from the spectators) were another colour than the same cells in the
+  // core's view. The core's message handlers (onmessage, addEventListener, set before its first
+  // send) get each message with its cell colours put right: decrypted with the key the core is at
+  // (our translator's: its own listener runs after), recoloured, encrypted again. A compressed
+  // cell update goes on as a plain one (same opcode: the key turns only at an 18). Once a message,
+  // whatever number of handlers.
+  var addEL = EventTarget.prototype.addEventListener, remEL = EventTarget.prototype.removeEventListener;
+  var wrapped = typeof WeakMap !== "undefined" ? new WeakMap() : null, fixedEv = typeof WeakMap !== "undefined" ? new WeakMap() : null;
+  function tapOf(ws) { return taps ? taps.get(ws) : ws.__maplusTap; }
+  function inbound(ws, e) {
+    var tap = tapOf(ws);
+    if (!tap || tap.injecting || !e || !(e.data instanceof ArrayBuffer) || !tap.t.ready || !fixedEv) return e;
+    if (fixedEv.has(e)) return fixedEv.get(e);
+    var out = e;
+    try { var d = recolorIn(tap, e.data); if (d) out = new MessageEvent("message", { data: d, origin: e.origin }); } catch (err) {}
+    fixedEv.set(e, out);
+    return out;
+  }
+  function wrapHandler(ws, fn) {
+    if (typeof fn !== "function" || !wrapped) return fn;
+    var w = wrapped.get(fn);
+    if (!w) { w = function (e) { return fn.call(this, inbound(ws, e)); }; wrapped.set(fn, w); }
+    return w;
+  }
+  (function () {
+    var d = Object.getOwnPropertyDescriptor(RealWS.prototype, "onmessage");
+    if (d && d.set && d.configurable) Object.defineProperty(RealWS.prototype, "onmessage", {
+      configurable: true, enumerable: d.enumerable,
+      get: function () { var w = d.get.call(this); return w && w.__maplusFn || w; },
+      set: function (fn) {
+        var w = isGameUrl(this.url) ? wrapHandler(this, fn) : fn;
+        if (w !== fn) w.__maplusFn = fn;
+        d.set.call(this, w);
+      }
+    });
+    RealWS.prototype.addEventListener = function (type, fn) {
+      if (type === "message" && isGameUrl(this.url) && typeof fn === "function") {
+        var a = [].slice.call(arguments); a[1] = wrapHandler(this, fn);
+        return addEL.apply(this, a);
+      }
+      return addEL.apply(this, arguments);
+    };
+    RealWS.prototype.removeEventListener = function (type, fn) {
+      if (type === "message" && typeof fn === "function" && wrapped && wrapped.has(fn)) {
+        var a = [].slice.call(arguments); a[1] = wrapped.get(fn);
+        return remEL.apply(this, a);
+      }
+      return remEL.apply(this, arguments);
+    };
+  })();
+  function recolorIn(tap, buf) {
+    var t = tap.t, u8 = xor(new Uint8Array(buf.slice(0)), t.inKey), plain = u8;
+    if (u8[0] === 255) {
+      if (u8.length < 6) return null;
+      plain = P.lz4Block(u8.subarray(5), new DataView(u8.buffer).getUint32(1, true));
+      if (!plain || plain[0] !== 16) return null;
+      plain = new Uint8Array(plain);
+    } else if (u8[0] !== 16) return null;
+    if (!recolorCells(plain, tap) && plain === u8) return null;
+    return xor(plain, t.inKey).buffer;
+  }
+  // a cell update's colours, in place: players by their id (sharedColor), their ejected mass by
+  // what this connection's colour for them became, food by its place (P.canonFood); our own cells
+  // as they are
+  function recolorCells(u8, tap) {
+    var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), n = u8.length, p = 3 + dv.getUint16(1, true) * 8;
+    var own = tap.t.ownIds, map = tap.colorMap || (tap.colorMap = {}), changed = false;
+    function str() { while (p < n && u8[p] !== 0) p++; p++; }
+    while (p + 4 <= n) {
+      var id = dv.getUint32(p, true); if (!id) break;
+      var x = dv.getInt32(p + 4, true), y = dv.getInt32(p + 8, true), size = dv.getUint16(p + 12, true), fl = u8[p + 14], ex = 0;
+      p += 15;
+      if (fl & 0x80) ex = u8[p++];
+      var at = -1;
+      if (fl & 0x02) { at = p; p += 3; }
+      if (fl & 0x04) str();
+      var named = false;
+      if (fl & 0x08) { named = u8[p] !== 0; str(); }
+      var pid = 0;
+      if (ex & 0x04) { pid = dv.getUint32(p, true); p += 4; }
+      if (at < 0 || p > n) continue;
+      var raw = u8.subarray(at, at + 3), rgb = null;
+      if (pid) {
+        if (own.indexOf(id) >= 0) continue;
+        rgb = sharedColor(pid, raw.slice());
+        map[raw[0] + "," + raw[1] + "," + raw[2]] = rgb;
+      } else if (fl & 0x20) rgb = map[raw[0] + "," + raw[1] + "," + raw[2]] || null;
+      else if (!(fl & 0x01) && size <= 25 && !named && P.canonFood) rgb = P.canonFood(x, y, size, raw.slice());
+      if (rgb && (rgb[0] !== raw[0] || rgb[1] !== raw[1] || rgb[2] !== raw[2])) { raw[0] = rgb[0]; raw[1] = rgb[1]; raw[2] = rgb[2]; changed = true; }
+    }
+    return changed;
   }
   RealWS.prototype.send = function (data) {
     var tap = taps ? taps.get(this) : this.__maplusTap;
@@ -1675,8 +1769,35 @@
     var layer = new Map(), layerDirty = false, layerPaths = null, layerRects = null, builtAt = 0;
     var CRC2 = window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype;
     function isFood(c) { return c.size <= 25 && !(c.flags & 0x21) && !c.pid && !(c.name && c.name.length); }
+    // One colour per pellet for every connection: public servers give each connection its own
+    // colours (players and food), so the same pellet changed colour as it went from a spectator's
+    // part of the map to our view. The first connection to see a pellet gives its colour, the
+    // others take it (found by its place: frames are a unit or two apart). P.canonFood: also for
+    // the game's own connection (the lite extension recolours what the core gets).
+    var foodReg = new Map(), foodRegN = 0, foodRegFor = null, FG = 64;
+    function canonFood(x, y, size, rgb) {
+      if (foodRegFor !== state.socket) { foodReg.clear(); foodRegN = 0; foodRegFor = state.socket; }
+      var gx = Math.floor(x / FG), gy = Math.floor(y / FG);
+      for (var a = gx - 1; a <= gx + 1; a++) for (var b = gy - 1; b <= gy + 1; b++) {
+        var l = foodReg.get(a * 100000 + b); if (!l) continue;
+        for (var i = 0; i < l.length; i++) { var f = l[i]; if (Math.abs(f.x - x) <= 4 && Math.abs(f.y - y) <= 4 && Math.abs(f.size - size) <= 2) return f.rgb; }
+      }
+      if (foodRegN > 60000) { foodReg.clear(); foodRegN = 0; }
+      var k = gx * 100000 + gy, L = foodReg.get(k), e = { x: x, y: y, size: size, rgb: rgb };
+      if (L) L.push(e); else foodReg.set(k, [e]);
+      foodRegN++;
+      return rgb;
+    }
+    P.canonFood = canonFood;
+    function canonCell(c) {
+      if (!c.rgb || c._canonOf === c.rgb) return;
+      var cr = canonFood(c.x, c.y, c.size, c.rgb);
+      c._canonOf = cr;
+      if (cr !== c.rgb) { c.rgb = cr; c._fc = null; }
+    }
+    // (rounded to 4 steps a channel for the batches: not something the eye tells apart)
     function foodColor(c) {
-      var r = c.rgb, q = function (v) { v = Math.min(255, Math.round(v / 17) * 17); return (v < 16 ? "0" : "") + v.toString(16); };
+      var r = c.rgb, q = function (v) { v = Math.min(255, Math.round(v / 4) * 4); return (v < 16 ? "0" : "") + v.toString(16); };
       return r ? "#" + q(r[0]) + q(r[1]) + q(r[2]) : "#888888";
     }
     function layerSet(sid, c) { if (layer.get(sid) !== c) { layer.set(sid, c); layerDirty = true; } }
@@ -1929,6 +2050,7 @@
       var sid = sp.sids[id];
       if (sid === undefined) sid = sp.sids[id] = (nextSid++ >>> 0);
       if (isFood(c)) { // the food layer's (the whole tile: it costs nothing off screen)
+        canonCell(c);
         if (sp.shown[sid]) uncand(sp, sid);
         if (inRect(X.tile, c.x, c.y) && !seenByUs(X, c)) layerSet(sid, c); else layerDel(sid);
         return;
